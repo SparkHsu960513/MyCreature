@@ -21,7 +21,7 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #cfc6b4;
+        background: #d9e7ef;
         color: #e8eef2;
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
           Roboto, "PingFang TC", "Noto Sans TC", sans-serif;
@@ -39,7 +39,7 @@
         cursor: crosshair;
       }
 
-      /* 左上角那顆太陽的光暈，用 CSS 再補一層，讓整體更像清晨 */
+      /* 左上角那顆太陽的光暈，用 CSS 再補一層，做出晴朗的天光 */
       #sunwash {
         position: fixed;
         inset: 0;
@@ -48,11 +48,23 @@
         mix-blend-mode: screen;
         background:
           radial-gradient(
-            ellipse 60% 50% at 14% -4%,
-            rgba(255, 236, 200, 0.30) 0%,
-            rgba(255, 214, 160, 0.10) 38%,
-            rgba(255, 200, 140, 0) 70%
+            ellipse 62% 52% at 9% -10%,
+            rgba(255, 247, 214, 0.42) 0%,
+            rgba(255, 231, 175, 0.14) 40%,
+            rgba(255, 214, 150, 0) 72%
           );
+      }
+
+      /* 電擊命中時的漫畫負片閃光：白色 + difference = 整張畫面黑白反相 */
+      #impact {
+        position: fixed;
+        inset: 0;
+        z-index: 6;
+        pointer-events: none;
+        background: #ffffff;
+        mix-blend-mode: difference;
+        opacity: 0;
+        will-change: opacity;
       }
 
       /* 四周淡淡的暗角，讓視線集中在中央的生物身上 */
@@ -64,9 +76,9 @@
         background:
           radial-gradient(
             ellipse at 50% 56%,
-            rgba(0, 0, 0, 0) 52%,
-            rgba(30, 24, 16, 0.10) 82%,
-            rgba(24, 19, 13, 0.30) 100%
+            rgba(0, 0, 0, 0) 58%,
+            rgba(36, 40, 30, 0.05) 84%,
+            rgba(30, 34, 26, 0.16) 100%
           );
       }
 
@@ -144,6 +156,7 @@
     <canvas id="scene"></canvas>
     <div id="sunwash"></div>
     <div id="vignette"></div>
+    <div id="impact"></div>
 
     <div id="label">
       <span class="dot"></span>
@@ -159,6 +172,30 @@
       並確認已開啟硬體加速。
     </div>
 
+    <script>
+      // 讓錯誤直接顯示在畫面上，避免「一片空白」卻不知道原因
+      function showError(msg) {
+        var el = document.getElementById('error');
+        if (!el) return;
+        el.style.display = 'flex';
+        el.style.whiteSpace = 'pre-wrap';
+        el.style.alignItems = 'flex-start';
+        el.style.justifyContent = 'flex-start';
+        el.style.fontSize = '12px';
+        el.style.overflow = 'auto';
+        el.textContent = String(msg);
+      }
+      window.addEventListener('error', function (e) {
+        var msg = (e && e.message) || e;
+        var where = e && e.filename ? '\n' + e.filename + ':' + e.lineno + ':' + e.colno : '';
+        var stack = e && e.error && e.error.stack ? '\n' + e.error.stack : '';
+        showError(msg + where + stack);
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        var r = e && e.reason;
+        showError((r && (r.stack || r.message)) || r || e);
+      });
+    </script>
     <script type="module" src="./main.js"></script>
   </body>
 </html>

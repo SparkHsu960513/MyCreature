@@ -1,5 +1,6 @@
 import * as THREE from '../vendor/three.module.js';
 import { Gear } from './gear.js';
+import { HuntRig } from './hunt.js';
 import { createSlimeBody, createSlimePool, createSlimeSkirt, makeRadialTexture } from './slime.js';
 
 const TAU = Math.PI * 2;
@@ -27,10 +28,10 @@ function slimeSurfacePoint(th, ph, out, lift = 1) {
   let y = Math.cos(ph);
   let z = sp * Math.sin(th);
 
-  y = Math.max(y * 0.60, -0.52) * 1.02;
+  y = Math.max(y * 0.57, -0.50) * 1.02;
 
   const bulge = 1 - THREE.MathUtils.smoothstep(y, -0.65, 0.30);
-  const spread = 1 + bulge * 0.62;
+  const spread = 1 + bulge * 0.72;
   x *= spread;
   z = z * spread * 1.05 + bulge * 0.06;
 
@@ -51,12 +52,14 @@ function slimeSurfacePoint(th, ph, out, lift = 1) {
  * 行為：自己挑一個目標 → 用蠕動的節奏爬過去 → 停下來呼吸放電 → 再挑下一個目標。
  */
 export class SlimeCreature {
-  constructor({ scene, bounds, ripples, sparks, trail, glowTexture }) {
+  constructor({ scene, bounds, ripples, sparks, trail, glowTexture, preyHerd, onImpact }) {
     this.scene = scene;
     this.bounds = bounds;
     this.ripples = ripples;
     this.sparks = sparks;
     this.trail = trail;
+    this.preyHerd = preyHerd;
+    this.onImpact = onImpact;
 
     this.pos = new THREE.Vector3(0, 0, 0.8);
     this.vel = new THREE.Vector3();
@@ -65,7 +68,7 @@ export class SlimeCreature {
     this.state = 'walk';
     this.idleTimer = 0;
 
-    this.speedBase = 1.85;
+    this.speedBase = 2.05;
     this.walkPhase = 0;
     this.bob = 0;
     this.landSquash = 0;
@@ -86,6 +89,25 @@ export class SlimeCreature {
     this.userTarget = null;
     this._markerPulse = 0;
 
+    // 點擊後的「注意到」延遲：牠不會立刻暴衝，而是先愣一下、壓低身體，
+    // 再慢慢加速。這是讓互動不要那麼突兀的關鍵。
+    this.noticeTimer = 0;
+    this.commandBoost = 0;
+
+    // ── 狩獵狀態機 ──────────────────────────────────────────────────
+    // phase: idle → lock（光罩）→ pull（牽引）→ charge（蓄電）
+    //        → shock（電擊）→ recover（回神）
+    this.hunt = {
+      phase: 'idle',
+      t: 0,
+      cooldown: 7,
+      prey: null,
+      domePower: 0,
+      beamPower: 0,
+      lastTarget: new THREE.Vector3(),
+    };
+    this.huntRig = new HuntRig(scene, glowTexture);
+
     // ── 軀體容器 ────────────────────────────────────────────────────
     this.group = new THREE.Group();
     this.group.position.copy(this.pos);
@@ -94,6 +116,25 @@ export class SlimeCreature {
     this.bodyHolder = new THREE.Group();
     this.bodyHolder.position.y = 0.62;
     this.group.add(this.bodyHolder);
+
+    // ── 分裂繁殖 ────────────────────────────────────────────────────
+    this.split = { active: false, t: 0, cooldown: 0, spawned: false };
+    this.splitSeam = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: glowTexture ?? makeRadialTexture(256),
+        color: 0xeaffff,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+      })
+    );
+    this.splitSeam.scale.set(0.10, 2.1, 1);
+    this.splitSeam.position.y = 0.05;
+    this.splitSeam.renderOrder = 9;
+    this.splitSeam.visible = false;
+    this.bodyHolder.add(this.splitSeam);
 
     this.bodyRadius = 1.2;
     this.body = createSlimeBody({ radius: this.bodyRadius });
@@ -293,34 +334,15 @@ export class SlimeCreature {
         map: glowTex,
         color: 0x000000,
         transparent: true,
-        opacity: 0.6,
+        opacity: 0.45,
         depthWrite: false,
       })
     );
     this.shadow.rotation.x = -Math.PI / 2;
     this.shadow.position.set(this.pos.x, 0.008, this.pos.z);
-    this.shadow.scale.setScalar(7.6);
+    this.shadow.scale.setScalar(8.2);
     this.shadow.renderOrder = 1;
     scene.add(this.shadow);
-
-    // ── 點擊目的地的小圈圈 ─────────────────────────────────────────
-    // 只是一個很淡的貼地圓環，告訴你「牠聽到你要去哪裡了」
-    this.marker = new THREE.Mesh(
-      new THREE.RingGeometry(0.36, 0.46, 40),
-      new THREE.MeshBasicMaterial({
-        color: 0x8ffff0,
-        transparent: true,
-        opacity: 0,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-    );
-    this.marker.rotation.x = -Math.PI / 2;
-    this.marker.position.y = 0.024;
-    this.marker.renderOrder = 3;
-    this.marker.visible = false;
-    scene.add(this.marker);
   }
 
   /**
@@ -329,6 +351,8 @@ export class SlimeCreature {
    */
   setDestination(x, z) {
     const b = this.bounds;
+    this._abortHunt();
+
     this.target.set(
       THREE.MathUtils.clamp(x, b.x[0], b.x[1]),
       0,
@@ -338,18 +362,234 @@ export class SlimeCreature {
     this.idleTimer = 0;
     this.userTarget = this.target.clone();
 
-    this.landSquash = 1.8;
-    this.wobble = 1.4;
+    // 先「注意到」再動：這段時間牠只會慢慢轉頭、壓低身體，
+    // 不會一被點擊就整坨暴衝出去。
+    this.noticeTimer = Math.min(0.5, 0.18 + Math.hypot(x - this.pos.x, z - this.pos.z) * 0.016);
+    this.commandBoost = 0;
+
+    this.landSquash = 0.5;
+    this.wobble = 0.4;
     this.dischargeTimer = 0.6;
 
-    this.marker.position.set(this.target.x, 0.024, this.target.z);
-    this.marker.visible = true;
-    this._markerPulse = 0;
-
-    this.ripples.spawn(this.target, 0x8ffff0);
+    // 回饋留在牠腳邊：地上不再出現目的地小圈圈
+    this.ripples.spawn(this.pos, 0x8ffff0);
   }
 
-  /** 挑一個新的漫遊目標 */
+  /** 射線有沒有打到牠的身體？（點牠 = 分裂，而不是叫牠走路） */
+  hitTest(raycaster) {
+    if (this.split.active) return false;
+    return raycaster.intersectObjects([this.body.mesh, this.skirt.mesh], false).length > 0;
+  }
+
+  /** 被點到：從中間拉長、裂開，掉出一隻新的小個體 */
+  split() {
+    if (this.split.active || this.split.cooldown > 0) return false;
+
+    this._abortHunt();
+    this.split.active = true;
+    this.split.t = 0;
+    this.split.spawned = false;
+    this.split.cooldown = 4.5;
+
+    this.userTarget = null;
+    this.vel.multiplyScalar(0.12);
+    this.state = 'idle';
+    this.idleTimer = 1.0;
+
+    this.landSquash = 1.1;
+    this.wobble = 1.2;
+    this.discharge(1.6);
+    return true;
+  }
+
+  _abortHunt() {
+    if (this.hunt.phase === 'idle') return;
+    if (this.hunt.prey) this.preyHerd?.release(this.hunt.prey);
+    this.hunt.prey = null;
+    this.hunt.phase = 'idle';
+    this.hunt.cooldown = Math.max(this.hunt.cooldown, 3.5);
+    this.hunt.domePower = 0;
+    this.hunt.beamPower = 0;
+    this.huntRig.hideAll();
+    this.idleTimer = 0.8;
+  }
+
+  /**
+   * 狩獵狀態機。
+   *
+   * idle → lock → pull → charge → shock → recover → idle
+   *
+   *   lock   光罩從地面張開，把獵物關在裡面
+   *   pull   光束出現，把獵物慢慢拖向自己
+   *   charge 光束收緊、開始蓄電
+   *   shock  鋸齒狀電擊 + 整個畫面負片閃光，獵物被壓扁
+   *   recover 收回光罩，慢慢恢復
+   */
+  _updateHunt(dt, time) {
+    const h = this.hunt;
+
+    if (h.phase === 'idle') {
+      h.cooldown -= dt;
+      if (
+        h.cooldown <= 0 &&
+        this.preyHerd &&
+        this.state === 'idle' &&
+        !this.userTarget &&
+        !this.split.active &&
+        this.noticeTimer <= 0
+      ) {
+        const prey = this.preyHerd.findHuntable(this.pos, 12);
+        if (prey) {
+          h.prey = prey;
+          this.preyHerd.claim(prey);
+          h.phase = 'lock';
+          h.t = 0;
+          this.idleTimer = 99;
+          this.vel.multiplyScalar(0.2);
+        } else {
+          h.cooldown = 2.2;
+        }
+      }
+      return;
+    }
+
+    // 獵物如果中途消失（被移除），安全地收手
+    if (!h.prey && h.phase !== 'shock' && h.phase !== 'recover') {
+      this._abortHunt();
+      return;
+    }
+
+    h.t += dt;
+
+    const preyPos = h.prey ? h.prey.holder.position : h.lastTarget;
+    const aim = new THREE.Vector3(preyPos.x, 0.45, preyPos.z);
+
+    // 光束起點：體內核心的世界座標
+    const from = new THREE.Vector3();
+    this.core.getWorldPosition(from);
+
+    if (h.phase === 'lock') {
+      const t = Math.min(1, h.t / 1.15);
+      h.domePower = 0.35 + t * 0.7;
+      h.beamPower = 0;
+      h.lastTarget.set(aim.x, aim.y, aim.z);
+
+      if (h.t >= 1.15) {
+        h.phase = 'pull';
+        h.t = 0;
+      }
+    } else if (h.phase === 'pull') {
+      const t = Math.min(1, h.t / 2.4);
+      h.domePower = 1.0 - t * 0.3;
+      h.beamPower = 0.3 + t * 0.55;
+
+      // 拖到身體正前方
+      const frontDist = 2.1;
+      const tx = this.pos.x + Math.sin(this.yaw) * frontDist;
+      const tz = this.pos.z + Math.cos(this.yaw) * frontDist;
+      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * 1.6));
+
+      h.lastTarget.set(tx, 0.45, tz);
+
+      if (h.t >= 2.4) {
+        h.phase = 'charge';
+        h.t = 0;
+      }
+    } else if (h.phase === 'charge') {
+      h.beamPower = 1.0;
+      h.domePower = 0.6;
+      h.lastTarget.lerp(aim, 0.25);
+
+      if (h.t >= 0.45) {
+        h.phase = 'shock';
+        h.t = 0;
+
+        this.huntRig.strike(from, aim.clone());
+        this.onImpact?.(1);
+
+        if (h.prey) this.preyHerd.collapse(h.prey);
+        h.prey = null;
+
+        this.discharge(2.2);
+        this.landSquash = 1.4;
+        this.wobble = 1.6;
+      }
+    } else if (h.phase === 'shock') {
+      h.beamPower = 0.12;
+      h.domePower = 0;
+
+      if (h.t >= 0.4) {
+        h.phase = 'recover';
+        h.t = 0;
+      }
+    } else if (h.phase === 'recover') {
+      h.beamPower *= Math.exp(-dt * 9);
+      h.domePower *= Math.exp(-dt * 9);
+
+      this.huntRig.aimBeam(from, h.lastTarget, h.beamPower);
+      this.huntRig.placeDome(h.lastTarget, 0.8, 0);
+
+      if (h.t >= 1.2) {
+        h.phase = 'idle';
+        h.cooldown = 9 + Math.random() * 8;
+        this.state = 'idle';
+        this.idleTimer = 1.2 + Math.random() * 1.4;
+        this.huntRig.hideAll();
+      }
+      return;
+    }
+
+    // 光罩與光束的每幀更新（shock 階段不畫光罩，只留殘光）
+    if (h.phase !== 'shock') {
+      this.huntRig.placeDome(aim, 0.78 + h.domePower * 0.15, h.domePower);
+    }
+    this.huntRig.aimBeam(from, h.phase === 'shock' ? h.lastTarget : aim, h.beamPower);
+  }
+
+  /** 分裂動畫：身體左右拉長、中央亮出一道縫，然後彈出新個體 */
+  _updateSplit(dt, time) {
+    this.split.cooldown = Math.max(0, this.split.cooldown - dt);
+
+    if (!this.split.active) {
+      if (this.splitSeam.visible) {
+        this.splitSeam.material.opacity *= Math.exp(-dt * 9);
+        if (this.splitSeam.material.opacity < 0.02) this.splitSeam.visible = false;
+      }
+      return;
+    }
+
+    this.split.t += dt / 1.05;
+    const t = Math.min(1, this.split.t);
+
+    const seam = Math.sin(Math.min(1, t) * Math.PI);
+    this.splitSeam.visible = true;
+    this.splitSeam.material.opacity = seam * 1.1;
+    this.splitSeam.scale.set(0.08 + seam * 0.14, 1.4 + seam * 1.2, 1);
+
+    // 拉到最開的時候，從側面掉出一隻小的
+    if (!this.split.spawned && t > 0.42) {
+      this.split.spawned = true;
+
+      const rightX = Math.cos(this.yaw);
+      const rightZ = -Math.sin(this.yaw);
+      const sx = this.pos.x + rightX * 1.15;
+      const sz = this.pos.z + rightZ * 1.15;
+
+      this.preyHerd?.spawnOffspring({ x: sx, z: sz }, 0.62);
+      this.ripples.spawn({ x: sx, z: sz }, 0xeaffff);
+      this.sparks?.burst(new THREE.Vector3(sx, 0.55, sz), 0xeaffff, 12);
+      this.discharge(1.5);
+    }
+
+    if (t >= 1) {
+      this.split.active = false;
+      this.splitSeam.visible = false;
+      this.userTarget = null;
+      this.state = 'idle';
+      this.idleTimer = 1.4 + Math.random() * 1.2;
+    }
+  }
+
   pickTarget() {
     const b = this.bounds;
     for (let i = 0; i < 10; i++) {
@@ -405,24 +645,41 @@ export class SlimeCreature {
   update(dt, time) {
     const b = this.bounds;
 
+    // 先跑「分裂」與「狩獵」的狀態機：它們會改動 state / 目標
+    this._updateSplit(dt, time);
+    this._updateHunt(dt, time);
+
+    const hunting = this.hunt.phase !== 'idle';
+    const busy = hunting || this.split.active;
+
+    if (this.noticeTimer > 0) this.noticeTimer -= dt;
+
     // ── 1. 決策：爬向目標 / 停下來休息 ────────────────────────────
     const dx = this.target.x - this.pos.x;
     const dz = this.target.z - this.pos.z;
     const dist = Math.hypot(dx, dz);
 
-    if (this.state === 'walk') {
-      if (dist < 0.55) {
+    if (busy) {
+      // 狩獵或分裂時整坨停住，只剩黏液在原地收縮
+      this.vel.multiplyScalar(Math.exp(-dt * 6.5));
+    } else if (this.state === 'walk') {
+      if (this.noticeTimer > 0) {
+        // 被點擊後先「注意到」：不移動，只把身體壓低
+        this.vel.multiplyScalar(Math.exp(-dt * 9));
+        this.landSquash += (0.5 - this.landSquash) * (1 - Math.exp(-dt * 5));
+      } else if (dist < 0.55) {
         this.state = 'idle';
         this.idleTimer = this.userTarget ? 1.6 : 1.2 + Math.random() * 2.2;
         if (this.userTarget) this.userTarget = null;
-        this.landSquash = 1.5;
-        this.wobble = 1.2;
-        this.discharge(1.6);
+        this.landSquash = 0.9;
+        this.wobble = 0.7;
+        this.discharge(1.2);
       } else {
         const desiredSpeed = this.speedBase * (dist < 1.6 ? 0.6 + dist * 0.25 : 1.0);
         const desiredX = (dx / dist) * desiredSpeed;
         const desiredZ = (dz / dist) * desiredSpeed;
-        const k = 1 - Math.exp(-dt * 4.6);
+        // 起步比較慢、越走越順，避免「一點就跑走」的突兀感
+        const k = 1 - Math.exp(-dt * 3.2);
         this.vel.x += (desiredX - this.vel.x) * k;
         this.vel.z += (desiredZ - this.vel.z) * k;
       }
@@ -464,6 +721,15 @@ export class SlimeCreature {
     }
     this.yawRate = yawDelta / Math.max(dt, 1e-4);
 
+    // 狩獵中：整隻慢慢轉向被抓住的獵物
+    if (hunting && this.hunt.prey) {
+      const pp = this.hunt.prey.holder.position;
+      const targetYaw = Math.atan2(pp.x - this.pos.x, pp.z - this.pos.z);
+      const prev = this.yaw;
+      this.yaw = lerpAngle(this.yaw, targetYaw, 1 - Math.exp(-dt * 3.4));
+      this.yawRate = wrapAngle(this.yaw - prev) / Math.max(dt, 1e-4);
+    }
+
     // 身體（齒輪、裙擺）的朝向落後 yaw 一大截：這是黏液的重點
     const lag = wrapAngle(this.yaw - this.bodyYaw);
     this.bodyYaw += lag * (1 - Math.exp(-dt * 1.15));
@@ -499,18 +765,19 @@ export class SlimeCreature {
 
     // 史萊姆伸縮：前後拉長、左右收窄，外加點擊造成的果凍晃動
     const stretch = this.stretch + this.wobble * 0.10;
+    const splitWave = this.split.active ? Math.sin(Math.min(1, this.split.t) * Math.PI) : 0;
     this.body.mesh.rotation.y = wrapAngle(this.yaw - this.bodyYaw);
     this.body.mesh.scale.set(
-      this.bodyRadius * (1 - squash * 0.6) * (1 - stretch * 0.5),
-      this.bodyRadius * (1 - squash * 0.9) * (1 + this.wobble * 0.05),
-      this.bodyRadius * (1 + squash) * (1 + stretch)
+      this.bodyRadius * (1 - squash * 0.6) * (1 - stretch * 0.5) * (1 + splitWave * 0.6),
+      this.bodyRadius * (1 - squash * 0.9) * (1 + this.wobble * 0.05) * (1 - splitWave * 0.26),
+      this.bodyRadius * (1 + squash) * (1 + stretch) * (1 + splitWave * 0.14)
     );
     this.body.mesh.position.set(0, 0, -this.trailOffset);
 
     this.skirt.mesh.scale.set(
-      1 + this.landSquash * 0.16,
+      1 + this.landSquash * 0.16 + splitWave * 0.22,
       1,
-      1 + this.landSquash * 0.16 + stretch * 0.8
+      1 + this.landSquash * 0.16 + stretch * 0.8 + splitWave * 0.18
     );
     this.skirt.mesh.position.z = -this.trailOffset * 1.8;
 
@@ -561,9 +828,9 @@ export class SlimeCreature {
         let sx = Math.sin(ph) * Math.cos(th);
         let sy = Math.cos(ph);
         let sz = Math.sin(ph) * Math.sin(th);
-        sy = Math.max(sy * 0.60, -0.52) * 1.02;
+        sy = Math.max(sy * 0.57, -0.50) * 1.02;
         const bulge = 1 - THREE.MathUtils.smoothstep(sy, -0.65, 0.30);
-        const spread = 1 + bulge * 0.62;
+        const spread = 1 + bulge * 0.72;
         g.sprite.position.set(
           sx * spread * this.bodyRadius,
           sy * this.bodyRadius,
@@ -615,7 +882,7 @@ export class SlimeCreature {
     const poolPulse = 1 + speedNorm * 0.05 + Math.sin(time * 1.25) * 0.012;
     this.pool.mesh.scale.setScalar(poolPulse);
     this.shadow.position.set(this.pos.x, 0.008, this.pos.z);
-    const shadowScale = 7.6 * (1 - this.bob * 1.4);
+    const shadowScale = 8.2 * (1 - this.bob * 1.4);
     this.shadow.scale.setScalar(shadowScale);
 
     if (speed > 0.2) {
@@ -626,15 +893,7 @@ export class SlimeCreature {
       }
     }
 
-    // ── 7. 目的地圈圈：行進時淡淡呼吸，抵達後縮小消失 ─────────────
-    if (this.userTarget) {
-      this._markerPulse += dt;
-      this.marker.visible = true;
-      this.marker.material.opacity = 0.45 + Math.sin(this._markerPulse * 5.0) * 0.18;
-      this.marker.scale.setScalar(1 + Math.sin(this._markerPulse * 2.4) * 0.09);
-    } else if (this.marker.visible) {
-      this.marker.material.opacity *= Math.exp(-dt * 5.0);
-      if (this.marker.material.opacity < 0.01) this.marker.visible = false;
-    }
+    // ── 7. 捕獵光罩 / 光束的收尾 ─────────────────────────────────
+    this.huntRig.update(dt, time);
   }
 }

@@ -15,8 +15,9 @@ export class Sky {
     this.uniforms = {
       uTime: { value: 0 },
       uSunDir: { value: sunDirection.clone().normalize() },
-      uHorizon: { value: new THREE.Color(0.52, 0.44, 0.33) },
-      uZenith: { value: new THREE.Color(0.13, 0.21, 0.32) },
+      // 晴朗、有一點復古感的白天：地平線帶暖霧，天頂是乾淨的藍
+      uHorizon: { value: new THREE.Color(0.84, 0.82, 0.72) },
+      uZenith: { value: new THREE.Color(0.34, 0.62, 0.92) },
     };
 
     const material = new THREE.ShaderMaterial({
@@ -57,28 +58,28 @@ export class Sky {
           vec3 d = normalize(vDir);
           float h = d.y;
 
-          // 地平線暖塵 → 天頂冷暗
-          vec3 col = mix(uHorizon, uZenith, smoothstep(-0.03, 0.52, h));
+          // 地平線暖白 → 天頂晴藍（有點「原子之心」那種明亮但不刺眼的日光）
+          vec3 col = mix(uHorizon, uZenith, smoothstep(-0.04, 0.60, h));
 
-          // 低空的厚灰塵帶：像沙塵貼在地平線上被風慢慢推
+          // 低空一點點柔和的光暈帶，不是末世沙塵
           float ang = atan(d.z, d.x);
-          float band = noise(vec2(ang * 2.6 + uTime * 0.006, h * 11.0 - uTime * 0.004));
-          float bandMask = smoothstep(-0.06, 0.02, h) * (1.0 - smoothstep(0.02, 0.30, h));
-          col += uHorizon * band * bandMask * 0.85;
+          float band = noise(vec2(ang * 2.0 + uTime * 0.004, h * 8.0 - uTime * 0.002));
+          float bandMask = smoothstep(-0.04, 0.03, h) * (1.0 - smoothstep(0.03, 0.22, h));
+          col += vec3(0.98, 0.95, 0.86) * band * bandMask * 0.22;
 
-          // 清晨薄薄的雲帶
-          float cloud = smoothstep(0.48, 0.80, noise(vec2(ang * 3.2 + uTime * 0.004, h * 7.0 - uTime * 0.003)));
-          cloud *= smoothstep(0.0, 0.10, h) * (1.0 - smoothstep(0.10, 0.30, h));
-          col += vec3(0.95, 0.86, 0.72) * cloud * 0.30;
+          // 薄雲
+          float cloud = smoothstep(0.52, 0.86, noise(vec2(ang * 3.6 + uTime * 0.003, h * 6.5 - uTime * 0.002)));
+          cloud *= smoothstep(0.04, 0.14, h) * (1.0 - smoothstep(0.14, 0.38, h));
+          col += vec3(1.0, 0.99, 0.96) * cloud * 0.35;
 
-          // 太陽：明亮但邊緣糊開的晨光，外圈拉出一大片暖霧
+          // 太陽：明亮、溫暖
           float sun = max(dot(d, normalize(uSunDir)), 0.0);
-          col += vec3(1.0, 0.88, 0.68) * pow(sun, 320.0) * 5.5;
-          col += vec3(1.0, 0.80, 0.52) * pow(sun, 12.0) * 0.85;
-          col += vec3(0.86, 0.64, 0.40) * pow(sun, 2.8) * 0.34;
+          col += vec3(1.0, 0.96, 0.86) * pow(sun, 520.0) * 6.0;
+          col += vec3(1.0, 0.90, 0.70) * pow(sun, 18.0) * 0.95;
+          col += vec3(0.96, 0.84, 0.56) * pow(sun, 3.2) * 0.28;
 
-          // 頭頂再壓暗一點，讓視線留在中央的生物身上
-          col *= 1.0 - smoothstep(0.40, 1.0, h) * 0.28;
+          // 頭頂保持明亮，不再壓黑
+          col += vec3(0.03, 0.05, 0.08) * smoothstep(0.35, 0.95, h);
 
           gl_FragColor = vec4(col, 1.0);
         }

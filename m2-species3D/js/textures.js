@@ -196,6 +196,60 @@ export function makeRustTexture(seed = 37) {
   return toTexture(canvas);
 }
 
+/**
+ * 一叢乾草：透明的底，中間長出幾十根彎曲的草葉。
+ *
+ * 這張圖會被貼在「交叉的兩三片平面」上，做出有厚度的草叢。
+ * 廢墟經過幾年之後，地面一定先被雜草接管——少了這個，
+ * 地面就只是一片貼圖，看起來會很假。
+ */
+export function makeGrassTexture(seed = 71) {
+  const size = 128;
+  const canvas = makeCanvas(size);
+  const ctx = canvas.getContext('2d');
+  const rand = makeRandom(seed);
+
+  ctx.clearRect(0, 0, size, size);
+  ctx.lineCap = 'round';
+
+  for (let i = 0; i < 46; i++) {
+    const baseX = size * 0.5 + range(rand, -30, 30);
+    const baseY = size * 0.97;
+    const height = range(rand, 0.40, 0.96) * size;
+    const bend = range(rand, -30, 30);
+    const tipX = baseX + bend;
+    const tipY = baseY - height;
+    const ctrlX = baseX + bend * 0.25;
+    const ctrlY = baseY - height * 0.55;
+
+    // 根部偏綠、末端偏乾黃
+    const dry = rand();
+    const r = Math.round(126 + dry * 96);
+    const g = Math.round(126 + dry * 62);
+    const b = Math.round(62 + dry * 18);
+
+    ctx.strokeStyle = `rgba(${r},${g},${b},${range(rand, 0.55, 1)})`;
+    ctx.lineWidth = range(rand, 1.1, 3.2);
+    ctx.beginPath();
+    ctx.moveTo(baseX, baseY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, tipX, tipY);
+    ctx.stroke();
+  }
+
+  // 底部一小撮深色的根
+  ctx.fillStyle = 'rgba(56,50,32,0.5)';
+  ctx.beginPath();
+  ctx.ellipse(size * 0.5, size * 0.965, 30, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = 4;
+  return tex;
+}
+
 /** 濕軟的泥土：深褐底 + 顆粒 + 小石頭（給漂浮的土塊用） */
 export function makeSoilTexture(seed = 53) {
   const size = 256;

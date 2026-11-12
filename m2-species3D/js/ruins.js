@@ -5,6 +5,7 @@ import {
   makeFacadeTexture,
   makeRustTexture,
   makeSoilTexture,
+  makeGrassTexture,
 } from './textures.js';
 
 /**
@@ -32,6 +33,7 @@ export class Ruins {
     rustMap.repeat.set(2, 2);
     const soilMap = makeSoilTexture(53);
     soilMap.repeat.set(2, 2);
+    const grassTexture = makeGrassTexture(71);
 
     this.materials = {
       concrete: new THREE.MeshStandardMaterial({
@@ -76,6 +78,9 @@ export class Ruins {
       }),
     };
 
+    // 草的貼圖比較特別：它要保留透明背景，所以不經過 repeat 處理
+    this.grassTexture = grassTexture;
+
     this._skyline(rand);
     this._megastructures(rand);
     this._brokenWalls(rand);
@@ -85,6 +90,16 @@ export class Ruins {
     this._girders(rand);
     this._cables(rand);
     this._fineDetails(rand);
+    this._midground(rand);
+    this._buildingShells(rand);
+    this._vehicles(rand);
+    this._crane(rand);
+    this._streetFurniture(rand);
+    this._slabsAndRebar(rand);
+    this._rubbleClusters(rand);
+    this._powerLines(rand);
+    this._weeds(rand);
+    this._banners(rand);
   }
 
   /** 最遠處的天際線：一大排高矮不一、頂端崩掉的塔樓 */
@@ -123,6 +138,51 @@ export class Ruins {
         chunk.rotation.set(range(rand, -0.4, 0.4), range(rand, 0, Math.PI), range(rand, -0.5, 0.5));
         this.group.add(chunk);
       }
+
+      // 有些塔樓還留著退縮的頂層與天線，天際線才不會是一片平掉的方塊
+      if (rand() < 0.58) {
+        const topW = w * range(rand, 0.42, 0.7);
+        const topH = range(rand, 2.0, 8.5);
+        const top = new THREE.Mesh(
+          new THREE.BoxGeometry(topW, topH, d * range(rand, 0.5, 0.8)),
+          this.materials.concrete
+        );
+        top.position.set(x, h - 1.6 + topH / 2, z);
+        top.rotation.y = tower.rotation.y;
+        this.group.add(top);
+
+        if (rand() < 0.55) {
+          const mastH = range(rand, 4.0, 11.0);
+          const mast = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.12, 0.22, mastH, 5),
+            this.materials.metal
+          );
+          mast.position.set(x, h - 1.6 + topH + mastH / 2, z);
+          this.group.add(mast);
+
+          const crossbar = new THREE.Mesh(
+            new THREE.BoxGeometry(range(rand, 1.6, 3.4), 0.1, 0.1),
+            this.materials.metal
+          );
+          crossbar.position.set(x, h - 1.6 + topH + mastH * 0.68, z);
+          this.group.add(crossbar);
+        }
+      }
+    }
+
+    // 更遠的一層剪影：只有模糊的形狀，靠霧把天際線往後推
+    for (let i = 0; i < 18; i++) {
+      const x = range(rand, -130, 130);
+      const z = range(rand, -112, -142);
+      const w = range(rand, 8, 22);
+      const h = range(rand, 12, 44);
+      const far = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, w * 0.8),
+        this.materials.charred
+      );
+      far.position.set(x, h / 2 - 2, z);
+      far.rotation.y = range(rand, -0.6, 0.6);
+      this.group.add(far);
     }
   }
 
@@ -150,6 +210,42 @@ export class Ruins {
         pier.position.set(x + (i === 0 ? -len * 0.3 : len * 0.3), deckY / 2, -40 - seg * 2);
         this.group.add(pier);
       }
+
+      // 橋面兩側的護欄：一排細柱 + 一條橫桿
+      for (const side of [-1, 1]) {
+        const railZ = -40 - seg * 2 + side * 3.65;
+        for (let p = 0; p < 9; p++) {
+          const post = new THREE.Mesh(
+            new THREE.BoxGeometry(0.09, 1.0, 0.09),
+            this.materials.metal
+          );
+          post.position.set(x - len / 2 + (p + 0.5) * (len / 9), deckY + 0.45, railZ);
+          post.rotation.z = range(rand, -0.06, 0.06);
+          this.group.add(post);
+        }
+        const rail = new THREE.Mesh(
+          new THREE.BoxGeometry(len * 0.98, 0.09, 0.09),
+          this.materials.metal
+        );
+        rail.position.set(x, deckY + 0.92, railZ);
+        this.group.add(rail);
+      }
+
+      // 斷橋兩端垂掛下來的鋼筋
+      for (let i = 0; i < 4; i++) {
+        const barLen = range(rand, 0.8, 2.6);
+        const bar = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.03, 0.03, barLen, 4),
+          this.materials.metal
+        );
+        bar.position.set(
+          x + (i < 2 ? -len / 2 : len / 2),
+          deckY - 0.2,
+          -40 - seg * 2 + range(rand, -2, 2)
+        );
+        bar.rotation.set(range(rand, -0.5, 0.5), 0, range(rand, -0.6, 0.6));
+        this.group.add(bar);
+      }
     }
 
     // ── 兩座冷卻塔（上緣崩掉） ─────────────────────────────────────
@@ -163,6 +259,19 @@ export class Ruins {
       );
       tower.position.set(cx, h / 2 - 1, cz);
       this.group.add(tower);
+
+      // 塔身的水平箍帶：讓巨大的曲面有尺度與層次
+      for (let b = 1; b <= 3; b++) {
+        const t = b / 4;
+        const radius = 7.4 + (4.6 - 7.4) * t;
+        const band = new THREE.Mesh(
+          new THREE.TorusGeometry(radius, 0.16, 4, 30),
+          this.materials.concrete
+        );
+        band.rotation.x = Math.PI / 2;
+        band.position.set(cx, h * t - 1, cz);
+        this.group.add(band);
+      }
     }
 
     // ── 懸在半空的巨大金屬骨架（像沒蓋完的廠房） ───────────────────
@@ -430,6 +539,515 @@ export class Ruins {
         post.position.set(bx + dx, 2.6, bz + 0.14);
         this.group.add(post);
       }
+    }
+  }
+
+  /**
+   * 加大的活動範圍（z 到 -9）裡不能空空的，否則往深處走會像走進一片空白。
+   * 這裡只放「貼地、低矮」的東西：斷牆基座、半埋的鋼樑、碎石堆。
+   * 生物是一坨黏液，可以直接從上面流過去，所以不需要碰撞。
+   */
+  _midground(rand) {
+    // 貼地的斷牆基座
+    for (let i = 0; i < 5; i++) {
+      const w = range(rand, 2.6, 6.2);
+      const h = range(rand, 0.35, 1.0);
+      const d = range(rand, 0.5, 1.2);
+      const wall = new THREE.Mesh(
+        new THREE.BoxGeometry(w, h, d),
+        this.materials.concrete
+      );
+      wall.position.set(range(rand, -11, 11), h * 0.5, range(rand, -10.5, -6.0));
+      wall.rotation.y = range(rand, -0.55, 0.55);
+      wall.rotation.z = range(rand, -0.03, 0.03);
+      this.group.add(wall);
+    }
+
+    // 倒在地上的鏽鋼樑
+    for (let i = 0; i < 4; i++) {
+      const len = range(rand, 3.0, 7.0);
+      const beam = new THREE.Mesh(
+        new THREE.BoxGeometry(len, 0.22, 0.34),
+        this.materials.rust
+      );
+      beam.position.set(range(rand, -12, 12), 0.11, range(rand, -10.5, -5.5));
+      beam.rotation.y = range(rand, 0, Math.PI);
+      beam.rotation.z = range(rand, -0.05, 0.05);
+      this.group.add(beam);
+    }
+
+    // 散在深處的碎石堆
+    for (let i = 0; i < 11; i++) {
+      const r = range(rand, 0.3, 0.95);
+      const rock = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(r, 0),
+        rand() > 0.82 ? this.materials.rust : this.materials.concrete
+      );
+      rock.position.set(range(rand, -12, 12), r * 0.45, range(rand, -10.8, -5.0));
+      rock.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
+      rock.scale.y = range(rand, 0.5, 0.9);
+      this.group.add(rock);
+    }
+  }
+
+  /** 中景的樓房殘骸：只剩柱子和樓板的「空殼」，讓廢墟有真正的內部深度 */
+  _buildingShells(rand) {
+    const spots = [
+      [-31, -25, 10, 7, 5],
+      [-15, -33, 8, 6, 4],
+      [17, -28, 9, 7, 5],
+      [31, -35, 11, 8, 6],
+    ];
+
+    for (const [cx, cz, w, d, floors] of spots) {
+      const h = floors * 3.0;
+
+      // 四根還站著的柱子
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const column = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, h, 0.9),
+            this.materials.concrete
+          );
+          column.position.set(
+            cx + sx * (w / 2 - 0.45),
+            h / 2 - 0.2,
+            cz + sz * (d / 2 - 0.45)
+          );
+          column.rotation.z = range(rand, -0.045, 0.045);
+          this.group.add(column);
+        }
+      }
+
+      // 一層一層的樓板：大部分已經崩掉，只剩歪斜的一角
+      for (let f = 1; f <= floors; f++) {
+        if (rand() > 0.86) continue;
+
+        const sw = w * range(rand, 0.35, 0.9);
+        const sd = d * range(rand, 0.35, 0.9);
+        const slab = new THREE.Mesh(
+          new THREE.BoxGeometry(sw, 0.28, sd),
+          this.materials.concrete
+        );
+        slab.position.set(
+          cx + range(rand, -w * 0.3, w * 0.3),
+          f * 3.0 - 0.2,
+          cz + range(rand, -d * 0.3, d * 0.3)
+        );
+        slab.rotation.set(
+          range(rand, -0.025, 0.025),
+          range(rand, -0.3, 0.3),
+          range(rand, -0.035, 0.035)
+        );
+        this.group.add(slab);
+
+        // 樓板邊緣垂下來的一段牆
+        if (rand() < 0.7) {
+          const wall = new THREE.Mesh(
+            new THREE.BoxGeometry(sw * range(rand, 0.4, 1.0), range(rand, 0.8, 2.0), 0.22),
+            this.materials.facade
+          );
+          wall.position.set(
+            slab.position.x + range(rand, -sw * 0.3, sw * 0.3),
+            slab.position.y + range(rand, 0.45, 1.1),
+            slab.position.z + sd * 0.5
+          );
+          wall.rotation.y = range(rand, -0.22, 0.22);
+          this.group.add(wall);
+        }
+      }
+
+      // 從斷面伸出來的鋼筋
+      const rebarCount = 7 + Math.floor(rand() * 6);
+      for (let i = 0; i < rebarCount; i++) {
+        const len = range(rand, 0.6, 2.4);
+        const bar = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.028, 0.028, len, 4),
+          this.materials.metal
+        );
+        bar.position.set(
+          cx + range(rand, -w * 0.5, w * 0.5),
+          range(rand, 1.0, h),
+          cz + range(rand, -d * 0.5, d * 0.5)
+        );
+        bar.rotation.set(range(rand, -1.4, 1.4), rand() * Math.PI, range(rand, -1.4, 1.4));
+        this.group.add(bar);
+      }
+    }
+  }
+
+  /** 報廢的車輛：提供尺度感，也讓「這裡以前有人生活」變得可讀 */
+  _vehicles(rand) {
+    const wheelGeometry = new THREE.CylinderGeometry(0.3, 0.3, 0.24, 10);
+    const wheelMaterial = new THREE.MeshStandardMaterial({
+      color: 0x1e1c19,
+      roughness: 0.96,
+      metalness: 0.05,
+      flatShading: true,
+    });
+
+    for (let i = 0; i < 7; i++) {
+      const truck = i === 2 || i === 5;
+      const x = (i % 2 === 0 ? -1 : 1) * range(rand, 5.2, 15.5);
+      const z = range(rand, -16.5, -6.8);
+      const len = truck ? range(rand, 4.6, 6.2) : range(rand, 2.2, 3.3);
+      const wid = truck ? 2.0 : 1.5;
+      const bodyH = truck ? 1.7 : 0.75;
+
+      const holder = new THREE.Group();
+
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(len, bodyH, wid),
+        this.materials.rust
+      );
+      body.position.y = bodyH / 2 + 0.3;
+      holder.add(body);
+
+      if (truck) {
+        const bed = new THREE.Mesh(
+          new THREE.BoxGeometry(len * 0.62, 0.55, wid * 1.02),
+          this.materials.charred
+        );
+        bed.position.set(len * 0.16, bodyH + 0.38, 0);
+        holder.add(bed);
+      } else {
+        const cabin = new THREE.Mesh(
+          new THREE.BoxGeometry(len * 0.44, 0.55, wid * 0.92),
+          this.materials.metal
+        );
+        cabin.position.set(-len * 0.05, bodyH + 0.32, 0);
+        holder.add(cabin);
+      }
+
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const wheel = new THREE.Mesh(wheelGeometry, wheelMaterial);
+          wheel.rotation.x = Math.PI / 2;
+          wheel.position.set(sx * len * 0.32, 0.3, sz * wid * 0.5);
+          holder.add(wheel);
+        }
+      }
+
+      holder.position.set(x, 0, z);
+      holder.rotation.set(0, range(rand, 0, Math.PI), range(rand, -0.06, 0.06));
+      this.group.add(holder);
+    }
+  }
+
+  /** 遠處的塔式吊車：傾斜的剪影，撐起整條天際線 */
+  _crane(rand) {
+    const x = -38;
+    const z = -44;
+    const mastH = 26;
+
+    // 四根主樑
+    for (const sx of [-0.7, 0.7]) {
+      for (const sz of [-0.7, 0.7]) {
+        const leg = new THREE.Mesh(
+          new THREE.BoxGeometry(0.22, mastH, 0.22),
+          this.materials.rust
+        );
+        leg.position.set(x + sx, mastH / 2, z + sz);
+        this.group.add(leg);
+      }
+    }
+
+    // 橫桿：把塔身變成一格一格的桁架
+    for (let y = 2; y < mastH; y += 2.2) {
+      const bars = [
+        [1.6, 0.12, 0, 0.7],
+        [1.6, 0.12, 0, -0.7],
+        [0.12, 1.6, 0.7, 0],
+        [0.12, 1.6, -0.7, 0],
+      ];
+      for (const [w, d, dx, dz] of bars) {
+        const bar = new THREE.Mesh(
+          new THREE.BoxGeometry(w, 0.12, d),
+          this.materials.rust
+        );
+        bar.position.set(x + dx, y, z + dz);
+        this.group.add(bar);
+      }
+    }
+
+    // 歪斜的水平吊臂
+    const jibLen = 27;
+    const jib = new THREE.Mesh(
+      new THREE.BoxGeometry(jibLen, 0.45, 0.6),
+      this.materials.metal
+    );
+    jib.position.set(x + jibLen * 0.34, mastH, z);
+    jib.rotation.z = -0.045;
+    this.group.add(jib);
+
+    // 吊臂尾端的配重
+    const weight = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.5, 1.6), this.materials.concrete);
+    weight.position.set(x - 4.6, mastH - 0.9, z);
+    this.group.add(weight);
+
+    // 吊臂上的斜拉鋼索
+    const cable = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(x, mastH + 4.2, z),
+      new THREE.Vector3(x + jibLen * 0.5, mastH + 2.0, z),
+      new THREE.Vector3(x + jibLen * 0.82, mastH + 0.2, z),
+    ]);
+    this.group.add(
+      new THREE.Mesh(new THREE.TubeGeometry(cable, 12, 0.05, 4, false), this.materials.metal)
+    );
+
+    // 從吊臂垂下來的鋼索與吊鉤
+    const dropLen = range(rand, 9, 15);
+    const drop = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.035, 0.035, dropLen, 4),
+      this.materials.metal
+    );
+    drop.position.set(x + jibLen * 0.72, mastH - dropLen / 2, z);
+    this.group.add(drop);
+
+    const hook = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.3), this.materials.rust);
+    hook.position.set(x + jibLen * 0.72, mastH - dropLen, z);
+    this.group.add(hook);
+
+    // 塔身上的小型平台
+    const platform = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.2, 2.2), this.materials.metal);
+    platform.position.set(x, mastH * 0.62, z);
+    this.group.add(platform);
+  }
+
+  /** 路邊的燈桿與路牌：小而能讀出「城市」的細節 */
+  _streetFurniture(rand) {
+    for (let i = 0; i < 5; i++) {
+      const x = range(rand, -17, 17);
+      const z = range(rand, -13.5, -6.4);
+      const h = range(rand, 3.2, 5.4);
+
+      const pole = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.07, 0.1, h, 6),
+        this.materials.metal
+      );
+      pole.position.set(x, h / 2, z);
+      pole.rotation.z = range(rand, -0.24, 0.24);
+      this.group.add(pole);
+
+      const armLen = range(rand, 0.9, 1.8);
+      const arm = new THREE.Mesh(
+        new THREE.BoxGeometry(armLen, 0.09, 0.09),
+        this.materials.metal
+      );
+      arm.position.set(x + armLen * 0.4, h * 0.94, z);
+      arm.rotation.z = range(rand, -0.12, 0.12);
+      this.group.add(arm);
+
+      const head = new THREE.Mesh(
+        new THREE.BoxGeometry(0.55, 0.14, 0.3),
+        this.materials.charred
+      );
+      head.position.set(x + armLen * 0.82, h * 0.92, z);
+      this.group.add(head);
+
+      // 折彎的燈桿上偶爾掛著一條斷線
+      if (rand() < 0.5) {
+        const wire = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.02, 0.02, range(rand, 1.0, 2.4), 3),
+          this.materials.metal
+        );
+        wire.position.set(x + armLen * 0.82, h * 0.82, z);
+        wire.rotation.z = range(rand, -0.5, 0.5);
+        this.group.add(wire);
+      }
+    }
+
+    // 傾倒的路牌
+    for (let i = 0; i < 3; i++) {
+      const x = range(rand, -13, 13);
+      const z = range(rand, -12, -6.6);
+      const post = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.05, 0.05, 2.4, 5),
+        this.materials.metal
+      );
+      post.position.set(x, 1.2, z);
+      post.rotation.z = range(rand, -0.4, 0.4);
+      this.group.add(post);
+
+      const sign = new THREE.Mesh(
+        new THREE.BoxGeometry(1.5, 0.75, 0.06),
+        this.materials.facade
+      );
+      sign.position.set(x + range(rand, -0.3, 0.3), 2.2, z);
+      sign.rotation.set(range(rand, -0.1, 0.1), range(rand, -0.5, 0.5), range(rand, -0.45, 0.45));
+      this.group.add(sign);
+    }
+  }
+
+  /** 倒在活動範圍裡的樓板與外露鋼筋：讓深處的地面不是平的 */
+  _slabsAndRebar(rand) {
+    for (let i = 0; i < 9; i++) {
+      const x = range(rand, -11, 11);
+      const z = range(rand, -12, -6.2);
+      const w = range(rand, 1.8, 4.2);
+      const d = range(rand, 1.4, 3.2);
+
+      const slab = new THREE.Mesh(
+        new THREE.BoxGeometry(w, range(rand, 0.18, 0.32), d),
+        this.materials.concrete
+      );
+      slab.position.set(x, range(rand, 0.3, 0.9), z);
+      slab.rotation.set(
+        range(rand, -0.9, 0.9),
+        range(rand, 0, Math.PI),
+        range(rand, -0.9, 0.9)
+      );
+      this.group.add(slab);
+
+      // 底下撐著的石塊
+      const prop = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(range(rand, 0.4, 0.8), 0),
+        this.materials.concrete
+      );
+      prop.position.set(x + range(rand, -0.6, 0.6), 0.25, z + range(rand, -0.6, 0.6));
+      this.group.add(prop);
+
+      // 從板子邊緣伸出來的鋼筋
+      for (let j = 0; j < 2; j++) {
+        const len = range(rand, 0.5, 1.5);
+        const bar = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.024, 0.024, len, 4),
+          this.materials.metal
+        );
+        bar.position.set(
+          x + range(rand, -w * 0.5, w * 0.5),
+          slab.position.y + range(rand, -0.1, 0.25),
+          z + d * 0.5
+        );
+        bar.rotation.set(range(rand, -0.4, 0.4), rand() * Math.PI, range(rand, -0.4, 0.4));
+        this.group.add(bar);
+      }
+    }
+  }
+
+  /** 成堆的碎石：比均勻散落更像真的崩塌過 */
+  _rubbleClusters(rand) {
+    const geometry = new THREE.DodecahedronGeometry(1, 0);
+
+    for (let c = 0; c < 9; c++) {
+      const cx = range(rand, -24, 24);
+      const cz = range(rand, -25, -7);
+      const count = 4 + Math.floor(rand() * 5);
+
+      for (let i = 0; i < count; i++) {
+        const s = range(rand, 0.12, 0.5);
+        const rock = new THREE.Mesh(
+          geometry,
+          rand() > 0.85 ? this.materials.rust : this.materials.concrete
+        );
+        rock.position.set(
+          cx + range(rand, -1.5, 1.5),
+          s * 0.3,
+          cz + range(rand, -1.5, 1.5)
+        );
+        rock.scale.set(s, s * range(rand, 0.4, 0.8), s * range(rand, 0.7, 1.2));
+        rock.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
+        this.group.add(rock);
+      }
+
+      // 堆裡比較大的一塊
+      if (rand() < 0.65) {
+        const s = range(rand, 0.6, 1.2);
+        const chunk = new THREE.Mesh(geometry, this.materials.concrete);
+        chunk.position.set(cx + range(rand, -0.8, 0.8), s * 0.3, cz + range(rand, -0.8, 0.8));
+        chunk.scale.set(s, s * 0.55, s * 0.9);
+        chunk.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
+        this.group.add(chunk);
+      }
+    }
+  }
+
+  /** 橫跨廢墟上空的舊電纜：幾條很細的黑線，增加畫面的層次 */
+  _powerLines(rand) {
+    const mat = new THREE.MeshBasicMaterial({ color: 0x2a2a28 });
+    for (let i = 0; i < 10; i++) {
+      const x1 = range(rand, -38, -4);
+      const x2 = x1 + range(rand, 18, 46);
+      const z = range(rand, -32, -10);
+      const y = range(rand, 5.5, 11.0);
+      const sag = range(rand, 0.5, 2.4);
+
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(x1, y, z),
+        new THREE.Vector3((x1 + x2) / 2, y - sag, z + range(rand, -1.2, 1.2)),
+        new THREE.Vector3(x2, y + range(rand, -0.6, 0.8), z + range(rand, -2, 2)),
+      ]);
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 18, 0.035, 4, false), mat);
+      this.group.add(tube);
+    }
+  }
+
+  /** 陽光照到的地方會長草：一叢一叢插在裂縫和牆角，沖淡末世感 */
+  _weeds(rand) {
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.grassTexture,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const plane = new THREE.PlaneGeometry(1, 1.4);
+
+    for (let i = 0; i < 70; i++) {
+      const x = range(rand, -28, 28);
+      const z = range(rand, -22, 1.5);
+      const s = range(rand, 0.35, 1.15);
+
+      const clump = new THREE.Group();
+      clump.position.set(x, 0, z);
+
+      // 兩片交叉的平面 = 一叢草（不用真正的 3D 葉片也夠看）
+      for (let k = 0; k < 2; k++) {
+        const blade = new THREE.Mesh(plane, mat);
+        blade.position.y = s * 0.62;
+        blade.scale.set(s, s * range(rand, 0.8, 1.25), 1);
+        blade.rotation.y = (k * Math.PI) / 2 + range(rand, -0.25, 0.25);
+        clump.add(blade);
+      }
+
+      // 偶爾再加一小撮黃色乾草
+      if (rand() < 0.28) {
+        const dry = new THREE.Mesh(plane, mat);
+        dry.material = mat.clone();
+        dry.material.color = new THREE.Color(0xd6c27a);
+        dry.position.y = s * 0.45;
+        dry.scale.set(s * 0.7, s * 0.85, 1);
+        dry.rotation.y = range(rand, 0, Math.PI);
+        clump.add(dry);
+      }
+
+      this.group.add(clump);
+    }
+  }
+
+  /** 破舊但還掛著的布條／旗幟：加一點顏色，讓場景不那麼死氣沉沉 */
+  _banners(rand) {
+    const colors = [0xe8d7a8, 0xffd36b, 0xcfefff, 0xf2b4a8];
+    for (let i = 0; i < 8; i++) {
+      const x = range(rand, -30, 30);
+      const z = range(rand, -30, -12);
+      const w = range(rand, 0.7, 1.8);
+      const h = range(rand, 1.2, 3.4);
+
+      const banner = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, h, 3, 6),
+        new THREE.MeshStandardMaterial({
+          color: colors[i % colors.length],
+          roughness: 0.95,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.82,
+        })
+      );
+      banner.position.set(x, range(rand, 3.0, 7.5), z);
+      banner.rotation.y = range(rand, -0.6, 0.6);
+      banner.rotation.z = range(rand, -0.08, 0.08);
+      this.group.add(banner);
     }
   }
 }

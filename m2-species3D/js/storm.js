@@ -17,7 +17,7 @@ export class Storm {
   constructor(scene, { glowTexture, boltCount = 5 } = {}) {
     this.scene = scene;
     this.bolts = [];
-    this.timer = 0.8;
+    this.timer = 5.0 + Math.random() * 4.0;
 
     for (let i = 0; i < boltCount; i++) {
       const positions = new Float32Array(SEGMENTS * 3);
@@ -174,9 +174,9 @@ export class Storm {
     this.timer -= dt;
     if (this.timer <= 0) {
       this.strike();
-      // 之後再隨機補一兩道比較弱的電弧，讓整片天空同時在放電
-      if (Math.random() < 0.55) this.strike();
-      this.timer = 1.2 + Math.random() * 2.6;
+      // 偶爾補一道比較弱的電弧
+      if (Math.random() < 0.25) this.strike();
+      this.timer = 6.0 + Math.random() * 8.0;
     }
 
     for (const bolt of this.bolts) {

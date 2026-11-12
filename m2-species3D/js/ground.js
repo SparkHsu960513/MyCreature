@@ -16,7 +16,7 @@ import * as THREE from '../vendor/three.module.js';
 export function createGround({ size = 200 } = {}) {
   const uniforms = {
     uTime: { value: 0 },
-    uFogColor: { value: new THREE.Color(0.34, 0.30, 0.245) },
+    uFogColor: { value: new THREE.Color(0.76, 0.74, 0.66) },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -54,56 +54,52 @@ export function createGround({ size = 200 } = {}) {
         vec2 p = vPosW.xz;
         float dist = length(p);
 
-        // ── 被曬乾的水泥地 + 大尺度髒污 ─────────────────────────────
+        // ── 被陽光曬暖的水泥地 + 泥土 ───────────────────────────────
         float n = noise(p * 0.28) * 0.55
                 + noise(p * 1.15) * 0.28
                 + noise(p * 4.2) * 0.12
                 + noise(p * 11.0) * 0.05;
-        vec3 col = vec3(0.180, 0.166, 0.142) + n * 0.058;
+        vec3 col = vec3(0.60, 0.58, 0.52) + n * 0.06;
 
-        // 風吹來的砂土，堆成一片片比較暖的色斑
-        float sand = smoothstep(0.42, 0.86, noise(p * 0.21 + 9.0));
-        col = mix(col, vec3(0.285, 0.236, 0.172), sand * 0.52);
+        // 曬乾的土色斑
+        float sand = smoothstep(0.40, 0.84, noise(p * 0.22 + 9.0));
+        col = mix(col, vec3(0.72, 0.66, 0.54), sand * 0.45);
 
-        // 細碎砂礫：一顆一顆被曬白的小石頭
+        // 裂縫間長出來的薄薄苔綠：陽光感很重要的來源
+        float moss = smoothstep(0.62, 0.92, noise(p * 0.55 + 4.0)) * smoothstep(0.45, 0.75, noise(p * 1.8 - 2.0));
+        col = mix(col, vec3(0.46, 0.58, 0.34), moss * 0.32);
+
+        // 細碎砂礫
         float grit = smoothstep(0.72, 0.94, noise(p * 9.0 + 13.0));
-        col *= 1.0 - grit * 0.18;
-        col += vec3(0.10, 0.095, 0.085) * smoothstep(0.9, 0.99, noise(p * 26.0)) * 0.5;
+        col *= 1.0 - grit * 0.10;
+        col += vec3(0.10, 0.10, 0.08) * smoothstep(0.9, 0.99, noise(p * 26.0)) * 0.35;
 
-        // 龜裂的縫：只在某些區塊出現，細細的深色線
+        // 龜裂的縫
         float crackField = noise(p * 0.14 + 7.0);
         float crackLine = smoothstep(0.030, 0.0, abs(noise(p * 0.62 + 3.0) - 0.5));
-        col *= 1.0 - crackLine * smoothstep(0.5, 0.8, crackField) * 0.30;
+        col *= 1.0 - crackLine * smoothstep(0.5, 0.8, crackField) * 0.22;
 
-        // ── 滲進地面的濕亮油漬，慢慢漂 ──────────────────────────────
-        float sheen = smoothstep(0.56, 0.92, noise(p * 0.16 + vec2(uTime * 0.010, -uTime * 0.007)));
-        col += vec3(0.045, 0.075, 0.065) * sheen;
-
-        // ── 舊網格：只在近中景若隱若現 ─────────────────────────────
+        // ── 舊地磚的接縫：只在近中景若隱若現 ───────────────────────
         vec2 gridUV = abs(fract(p * 0.25) - 0.5);
         float line = min(gridUV.x, gridUV.y);
         float grid = smoothstep(0.013, 0.0, line);
-        float gridFade = smoothstep(38.0, 7.0, dist) * smoothstep(4.0, 16.0, dist);
+        float gridFade = smoothstep(42.0, 7.0, dist) * smoothstep(4.0, 16.0, dist);
         float gridBreak = smoothstep(0.25, 0.62, noise(p * 0.9 + 5.0));
-        col += vec3(0.085, 0.140, 0.135) * grid * gridFade * gridBreak * 0.7;
+        col += vec3(0.16, 0.15, 0.13) * grid * gridFade * gridBreak * 0.35;
 
-        // ── 中央暖色光池：把生物圈在視線中心 ───────────────────────
-        col += vec3(0.150, 0.100, 0.045) * smoothstep(15.0, 2.5, dist) * 0.95;
-
-        // ── 遠處沙塵：把地平線接回天空的暖灰 ───────────────────────
-        float dustNoise = noise(p * 0.075 + vec2(uTime * 0.004, 0.0));
-        float haze = smoothstep(16.0, 68.0, dist);
-        col = mix(col, uFogColor * (0.82 + dustNoise * 0.35), haze * 0.92);
-
-        // ── 左後方的陽光：把整片遠景染暖 ───────────────────────────
+        // ── 陽光照下來的暖色 ───────────────────────────────────────
         vec2 sunFlat = normalize(vec2(-0.68, -0.74));
         float facingSun = max(dot(normalize(p + vec2(0.001)), sunFlat), 0.0);
-        float sunPool = pow(facingSun, 4.0) * smoothstep(10.0, 58.0, dist);
-        col += vec3(0.62, 0.42, 0.20) * sunPool * 1.15;
+        float sunPool = pow(facingSun, 3.5) * smoothstep(6.0, 52.0, dist);
+        col += vec3(0.38, 0.30, 0.16) * sunPool * 0.85;
 
-        // 地面上被陽光拉長的亮帶
-        float streak = smoothstep(0.55, 1.0, noise(p * vec2(0.10, 0.42) + vec2(-uTime * 0.008, 0.0)));
-        col += vec3(0.14, 0.10, 0.055) * streak * sunPool * 0.8;
+        // 中央一點柔光，讓主角站的地方更亮
+        col += vec3(0.12, 0.11, 0.08) * smoothstep(18.0, 3.0, dist);
+
+        // ── 遠處薄霧：融入晴空 ─────────────────────────────────────
+        float dustNoise = noise(p * 0.075 + vec2(uTime * 0.003, 0.0));
+        float haze = smoothstep(18.0, 78.0, dist);
+        col = mix(col, uFogColor * (0.95 + dustNoise * 0.18), haze * 0.78);
 
         gl_FragColor = vec4(col, 1.0);
       }

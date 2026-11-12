@@ -14,7 +14,7 @@ import { makeRandom, range } from './random.js';
 export class SunShafts {
   constructor({ count = 9, color = 0xffe0b0, sunPosition } = {}) {
     this.group = new THREE.Group();
-    this.sunPosition = (sunPosition ?? new THREE.Vector3(-46, 7.5, -62)).clone();
+    this.sunPosition = (sunPosition ?? new THREE.Vector3(-48, 42, -52)).clone();
 
     const rand = makeRandom(76231);
     const up = new THREE.Vector3(0, 1, 0);
@@ -24,7 +24,7 @@ export class SunShafts {
       const uniforms = {
         uTime: { value: 0 },
         uSeed: { value: rand() * 20 },
-        uOpacity: { value: range(rand, 0.07, 0.19) },
+        uOpacity: { value: range(rand, 0.045, 0.115) },
         uColor: { value: new THREE.Color(color) },
       };
 
@@ -91,7 +91,7 @@ export class SunShafts {
 
             float alpha = uOpacity * facing * ends * streak * (0.65 + grit * 0.6);
             // 光束中心再補一條比較亮的核心，讓光有「穿透」的感覺
-            alpha += uOpacity * pow(facing, 5.0) * ends * 0.5;
+            alpha += uOpacity * pow(facing, 5.0) * ends * 0.3;
             gl_FragColor = vec4(uColor, alpha);
           }
         `,
@@ -106,7 +106,7 @@ export class SunShafts {
       const dir = target.sub(this.sunPosition).normalize();
 
       const length = range(rand, 70, 115);
-      const radius = range(rand, 3.2, 8.5);
+      const radius = range(rand, 4.5, 11.0);
       const mesh = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 20, 1, true), material);
       mesh.scale.set(radius, length, radius);
       mesh.position.y = -length / 2;
@@ -246,5 +246,55 @@ export class Dust {
     }
 
     posAttr.needsUpdate = true;
+  }
+}
+
+/**
+ * 貼近地面的霧帶。
+ *
+ * 在幾個不同的深度放幾片很寬、很扁的柔光貼圖，顏色偏暖，
+ * 用加色混合疊在廢墟前面。它的作用不是「霧」，而是把畫面切成
+ * 前景 / 中景 / 遠景三層，讓陽光在穿過不同深度時有被空氣稀釋的感覺。
+ */
+export class Haze {
+  constructor({ texture, count = 7 } = {}) {
+    this.group = new THREE.Group();
+    const rand = makeRandom(91823);
+    this.items = [];
+
+    for (let i = 0; i < count; i++) {
+      const material = new THREE.SpriteMaterial({
+        map: texture ?? null,
+        color: 0xffe3bb,
+        transparent: true,
+        opacity: range(rand, 0.035, 0.075),
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true,
+        fog: false,
+      });
+
+      const sprite = new THREE.Sprite(material);
+      const z = -8 - i * 6.5 + range(rand, -2, 2);
+      sprite.position.set(range(rand, -20, 16), range(rand, 0.9, 3.4), z);
+      const s = range(rand, 20, 42);
+      sprite.scale.set(s * 1.9, s * 0.55, 1);
+      sprite.renderOrder = 2;
+      this.group.add(sprite);
+
+      this.items.push({
+        sprite,
+        base: material.opacity,
+        phase: rand() * Math.PI * 2,
+        speed: range(rand, 0.05, 0.14),
+      });
+    }
+  }
+
+  update(time) {
+    for (const item of this.items) {
+      const breathe = 0.78 + 0.22 * Math.sin(time * item.speed + item.phase);
+      item.sprite.material.opacity = item.base * breathe;
+    }
   }
 }
