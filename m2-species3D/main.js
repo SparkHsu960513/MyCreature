@@ -25,18 +25,19 @@ const renderer = new THREE.WebGLRenderer({
   antialias: true,
   powerPreference: 'high-performance',
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// 效能優先：DPR 太高時填充率會暴增，1.25 在大多數螢幕上仍夠清晰
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.22;
+renderer.toneMappingExposure = 1.38;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 // ── 場景 ──────────────────────────────────────────────────────────────
 const scene = new THREE.Scene();
-// 晴天遠處的空氣：淡淡的暖灰藍，而不是末世感的沙塵
-scene.fog = new THREE.FogExp2(0xcfd4c9, 0.0066);
+// 晴天遠處的空氣：很淡，讓陽光和遠景保有通透感
+scene.fog = new THREE.FogExp2(0xdce6e8, 0.0042);
 
 const camera = new THREE.PerspectiveCamera(
   45,
@@ -58,30 +59,30 @@ const sky = new Sky({ sunDirection });
 scene.add(sky.mesh);
 
 // ── 燈光：晴朗的正午陽光（左上斜射）+ 藍天補光 + 一點冷色輪廓 ──────────
-const hemi = new THREE.HemisphereLight(0xdff2ff, 0x9a8863, 1.75);
+const hemi = new THREE.HemisphereLight(0xe8f6ff, 0xa89366, 1.85);
 scene.add(hemi);
 
-const keyLight = new THREE.DirectionalLight(0xfff4dc, 3.7);
+const keyLight = new THREE.DirectionalLight(0xfff8e4, 5.2);
 keyLight.position.copy(sunDirection).multiplyScalar(72);
 keyLight.castShadow = true;
-keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.mapSize.set(1024, 1024);
 keyLight.shadow.camera.left = -42;
 keyLight.shadow.camera.right = 42;
 keyLight.shadow.camera.top = 42;
 keyLight.shadow.camera.bottom = -42;
 keyLight.shadow.camera.near = 1;
 keyLight.shadow.camera.far = 210;
-keyLight.shadow.bias = -0.0006;
-keyLight.shadow.normalBias = 0.05;
-keyLight.shadow.radius = 3;
+keyLight.shadow.bias = -0.0008;
+keyLight.shadow.normalBias = 0.04;
+keyLight.shadow.radius = 2;
 scene.add(keyLight);
 scene.add(keyLight.target);
 
-const rimLight = new THREE.DirectionalLight(0x9fe2ff, 0.65);
+const rimLight = new THREE.DirectionalLight(0xb8ecff, 0.55);
 rimLight.position.set(10, 6.0, 7.0);
 scene.add(rimLight);
 
-const coolFill = new THREE.DirectionalLight(0xb4cbe2, 0.4);
+const coolFill = new THREE.DirectionalLight(0xc8ddf0, 0.35);
 coolFill.position.set(-3, 5, 10);
 scene.add(coolFill);
 
@@ -109,13 +110,20 @@ scene.add(ruins.group);
 const debris = new FloatingDebris({ materials: ruins.materials, seed: 20261113, count: 16 });
 scene.add(debris.group);
 
-// 讓廢墟與漂浮殘骸真的把影子投到地面上
+// 讓主要結構投影子；小型裝飾（草、布條、細電纜等）不投影以節省效能
 for (const root of [ruins.group, debris.group]) {
   root.traverse((obj) => {
-    if (obj.isMesh) {
-      obj.castShadow = true;
-      obj.receiveShadow = true;
+    if (!obj.isMesh) return;
+    obj.receiveShadow = true;
+    const geo = obj.geometry;
+    const box = geo?.boundingBox || (geo?.computeBoundingBox(), geo?.boundingBox);
+    let big = true;
+    if (box) {
+      const s = box.getSize(new THREE.Vector3());
+      const maxS = Math.max(s.x, s.y, s.z) * (obj.scale?.x || 1);
+      big = maxS > 1.4;
     }
+    obj.castShadow = big && !obj.isSprite;
   });
 }
 
@@ -124,15 +132,15 @@ const life = new BackgroundLife({ glowTexture });
 scene.add(life.group);
 
 // ── 陽光光束與灰塵 ────────────────────────────────────────────────────
-const shafts = new SunShafts({ count: 9, color: 0xffe2b4, sunPosition });
+const shafts = new SunShafts({ count: 7, color: 0xffe8b8, sunPosition });
 shafts.setTexture(glowTexture);
 scene.add(shafts.group);
 
-const dust = new Dust({ count: 900, texture: glowTexture });
+const dust = new Dust({ count: 360, texture: glowTexture });
 scene.add(dust.points);
 
 // ── 貼地霧帶：把前景、中景、遠景分層 ──────────────────────────────────
-const haze = new Haze({ texture: glowTexture, count: 7 });
+const haze = new Haze({ texture: glowTexture, count: 4 });
 scene.add(haze.group);
 
 // ── 背景電磁風暴 ──────────────────────────────────────────────────────
@@ -143,13 +151,14 @@ const ripples = new RipplePool(scene, 16);
 const sparks = new SparkPool(scene, glowTexture, 64);
 const trail = new TrailPool(scene, 48);
 
-// 電擊命中時的漫畫式負片閃光（同時通知主迴圈做鏡頭震動）
-let impactShake = 0;
-const impact = new ImpactFlash({
-  onShake: (strength) => {
-    impactShake = Math.max(impactShake, strength);
-  },
-});
+// 電擊命中時的漫畫定格：白底 + 黑色剪影 + 衝擊線（在 main 迴圈裡做特殊渲染）
+const impact = new ImpactFlash();
+const impactState = {
+  active: false,
+  timer: 0,
+  duration: 0.32, // 縮短定格
+  prey: null,
+};
 
 const creature = new SlimeCreature({
   scene,
@@ -158,7 +167,19 @@ const creature = new SlimeCreature({
   trail,
   glowTexture,
   preyHerd: life,
-  onImpact: () => impact.trigger(1),
+  onImpact: ({ prey } = {}) => {
+    impactState.active = true;
+    impactState.timer = impactState.duration;
+    impactState.prey = prey || null;
+
+    // 爆炸火花（定格當下可見）
+    if (prey?.holder?.position) {
+      sparks.burst(new THREE.Vector3(prey.holder.position.x, 0.5, prey.holder.position.z), 0xffffff, 24);
+      sparks.burst(new THREE.Vector3(prey.holder.position.x, 0.5, prey.holder.position.z), 0x111111, 18);
+    }
+
+    impact.trigger();
+  },
   // 左右各 3 倍、往深處 2 倍：世界夠大，鏡頭會跟著牠移動
   bounds: { x: [-19.5, 19.5], z: [-20.0, 3.4] },
 });
@@ -166,9 +187,7 @@ const creature = new SlimeCreature({
 // 出生時先朝鏡頭看一眼，再開始漫遊
 creature.yaw = 0;
 
-// ── 滑鼠 / 觸控：點地面就叫牠過去 ──────────────────────────────────────
-// 用射線打在地面平面上，換算成世界座標再交給 creature.setDestination。
-// 按住拖曳時也可以連續指定方向（有節流，避免每個 pointermove 都丟漣漪）。
+// ── 滑鼠 / 觸控：左鍵移動或點生物分裂、右鍵生成個體、滾輪改變視角 ────
 const raycaster = new THREE.Raycaster();
 const pointerNDC = new THREE.Vector2();
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -176,6 +195,10 @@ const pointerHit = new THREE.Vector3();
 
 let pointerHeld = false;
 let lastCommand = -1e9;
+
+// 視角縮放（滾輪控制）：1 = 預設距離，越大越遠
+let viewZoom = 1;
+let viewZoomTarget = 1;
 
 function setRay(event) {
   const rect = canvas.getBoundingClientRect();
@@ -199,7 +222,22 @@ function commandAt(event, force = false) {
   creature.setDestination(p.x, p.z);
 }
 
+canvas.addEventListener('contextmenu', (event) => {
+  event.preventDefault();
+});
+
 canvas.addEventListener('pointerdown', (event) => {
+  // 右鍵：在點擊位置生成一隻同類個體
+  if (event.button === 2) {
+    const p = groundPointFromEvent(event);
+    if (p && life.spawnAt) {
+      life.spawnAt(p.x, p.z);
+    } else if (p) {
+      life.spawnOffspring({ x: p.x, z: p.z }, 0.5 + Math.random() * 0.18);
+    }
+    return;
+  }
+
   if (event.button !== 0 && event.pointerType === 'mouse') return;
 
   // 先檢查是不是點在牠身上：點生物 = 分裂，點地面 = 移動
@@ -234,11 +272,21 @@ canvas.addEventListener('pointerup', releasePointer);
 canvas.addEventListener('pointercancel', releasePointer);
 window.addEventListener('blur', () => releasePointer());
 
+canvas.addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault();
+    const delta = Math.sign(event.deltaY);
+    viewZoomTarget = THREE.MathUtils.clamp(viewZoomTarget + delta * 0.08, 0.55, 1.85);
+  },
+  { passive: false }
+);
+
 // ── 視窗縮放 ──────────────────────────────────────────────────────────
 function onResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
   renderer.setSize(window.innerWidth, window.innerHeight);
 }
 window.addEventListener('resize', onResize);
@@ -247,55 +295,84 @@ window.addEventListener('resize', onResize);
 const clock = new THREE.Clock();
 let firstFrame = true;
 
-// 鏡頭要跟隨的點：不是死盯著生物，而是慢慢追上去
+// 鏡頭只左右跟隨；深度（Z）保持固定，生物往內走時鏡頭留在原地
 const camFocus = new THREE.Vector3(0, 0, 0.8);
+const CAM_Z_BASE = 0.8;
 
 function animate() {
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const rawDt = Math.min(clock.getDelta(), 0.05);
   const time = clock.elapsedTime;
+  const frozen = impactState.active;
+  const dt = frozen ? 0 : rawDt;
 
-  creature.update(dt, time);
-  ripples.update(dt);
-  sparks.update(dt);
-  trail.update(dt);
-  storm.update(dt, time);
-  shafts.update(time);
-  dust.update(dt, time);
-  haze.update(time);
-  debris.update(time);
-  life.update(dt, time);
-  sky.update(time);
-  ground.uniforms.uTime.value = time;
+  if (impactState.active) {
+    impactState.timer -= rawDt;
+    if (impactState.timer <= 0) {
+      impactState.active = false;
+      impact.hide();
+      canvas.style.filter = '';
+      // 定格結束後，獵物才真正爆裂、主體吸食
+      creature.finalizeImpact();
+      impactState.prey = null;
+    } else {
+      // 黑白 → 黑白反相 → 黑白 → 正常
+      const t = 1 - impactState.timer / impactState.duration; // 0..1
+      if (t < 0.25) {
+        canvas.style.filter = 'grayscale(1) contrast(1.2)';
+      } else if (t < 0.5) {
+        canvas.style.filter = 'grayscale(1) invert(1) contrast(1.2)';
+      } else if (t < 0.75) {
+        canvas.style.filter = 'grayscale(1) contrast(1.2)';
+      } else {
+        canvas.style.filter = 'none';
+      }
+    }
+  }
 
-  // ── 鏡頭：世界變大之後，牠走到哪裡，鏡頭就慢慢跟到哪裡 ──────────
-  camFocus.x += (creature.pos.x - camFocus.x) * (1 - Math.exp(-dt * 1.7));
-  camFocus.z += (creature.pos.z - camFocus.z) * (1 - Math.exp(-dt * 1.2));
+  if (!frozen) {
+    creature.update(dt, time);
+    ripples.update(dt);
+    sparks.update(dt);
+    trail.update(dt);
+    storm.update(dt, time);
+    shafts.update(time);
+    dust.update(dt, time);
+    haze.update(time);
+    debris.update(time);
+    life.update(dt, time);
+    sky.update(time);
+    ground.uniforms.uTime.value = time;
+  }
 
-  impactShake *= Math.exp(-dt * 7.5);
-  const shakeAmp = impactShake * 0.42;
-  const shakeX = Math.sin(time * 91.0) * shakeAmp;
-  const shakeY = Math.cos(time * 77.0) * shakeAmp * 0.72;
-  const shakeZ = Math.sin(time * 63.0) * shakeAmp * 0.4;
+  // ── 鏡頭：只跟 X 軸（左右），Z 深度固定；滾輪改變遠近與俯角 ─────
+  camFocus.x += (creature.pos.x - camFocus.x) * (1 - Math.exp(-rawDt * 1.7));
+  camFocus.z = CAM_Z_BASE;
+  viewZoom += (viewZoomTarget - viewZoom) * (1 - Math.exp(-rawDt * 6));
 
   const driftX = Math.sin(time * 0.11) * 0.34;
   const driftY = Math.sin(time * 0.17) * 0.1;
 
-  camera.position.set(
-    camFocus.x + driftX + shakeX,
-    5.4 + driftY + shakeY,
-    camFocus.z + 12.6 + shakeZ
-  );
-  camera.lookAt(
-    camFocus.x + 0.06 * Math.sin(time * 0.08),
-    1.65,
-    camFocus.z - 0.8 + shakeZ * 0.5
-  );
+  const camDist = 12.6 * viewZoom;
+  const camH = 3.0 + 2.6 * viewZoom;
+  const lookH = 1.35 + 0.35 * (1 - (viewZoom - 0.55) / 1.3);
 
-  // 陰影範圍跟著生物移動，走到場地邊緣也還是有影子
+  // 獵殺定格時震一下（漫畫衝擊感）
+  let shakeX = 0, shakeY = 0;
+  if (impactState.active) {
+    const k = Math.min(1, impactState.timer / 0.18);
+    const amp = 0.18 * k;
+    shakeX = (Math.random() - 0.5) * 2 * amp;
+    shakeY = (Math.random() - 0.5) * 2 * amp;
+  }
+
+  camera.position.set(camFocus.x + driftX + shakeX, camH + driftY + shakeY, camFocus.z + camDist);
+  camera.lookAt(camFocus.x + 0.06 * Math.sin(time * 0.08) + shakeX * 0.3, lookH, camFocus.z - 0.8);
+
   keyLight.position.copy(camFocus).addScaledVector(sunDirection, 72);
   keyLight.target.position.copy(camFocus);
   keyLight.target.updateMatrixWorld();
 
+  // 畫面照常渲染；定格時由 CSS 濾鏡變黑白並疊加放射短線
   renderer.render(scene, camera);
 
   if (firstFrame) {

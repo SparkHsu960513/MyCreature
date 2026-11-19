@@ -55,16 +55,21 @@
           );
       }
 
-      /* 電擊命中時的漫畫負片閃光：白色 + difference = 整張畫面黑白反相 */
-      #impact {
+      /* 漫畫定格：純白底 + 衝擊線疊層（3D 剪影由 renderer 在同一時間繪製） */
+      #impact-white {
         position: fixed;
         inset: 0;
         z-index: 6;
         pointer-events: none;
         background: #ffffff;
-        mix-blend-mode: difference;
         opacity: 0;
-        will-change: opacity;
+      }
+      #impact-lines {
+        position: fixed;
+        inset: 0;
+        z-index: 7;
+        pointer-events: none;
+        opacity: 0;
       }
 
       /* 四周淡淡的暗角，讓視線集中在中央的生物身上 */
@@ -156,7 +161,8 @@
     <canvas id="scene"></canvas>
     <div id="sunwash"></div>
     <div id="vignette"></div>
-    <div id="impact"></div>
+    <div id="impact-white"></div>
+    <canvas id="impact-lines"></canvas>
 
     <div id="label">
       <span class="dot"></span>

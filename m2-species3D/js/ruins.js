@@ -965,7 +965,7 @@ export class Ruins {
   /** 橫跨廢墟上空的舊電纜：幾條很細的黑線，增加畫面的層次 */
   _powerLines(rand) {
     const mat = new THREE.MeshBasicMaterial({ color: 0x2a2a28 });
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 7; i++) {
       const x1 = range(rand, -38, -4);
       const x2 = x1 + range(rand, 18, 46);
       const z = range(rand, -32, -10);
@@ -992,7 +992,7 @@ export class Ruins {
     });
     const plane = new THREE.PlaneGeometry(1, 1.4);
 
-    for (let i = 0; i < 70; i++) {
+    for (let i = 0; i < 28; i++) {
       const x = range(rand, -28, 28);
       const z = range(rand, -22, 1.5);
       const s = range(rand, 0.35, 1.15);
@@ -1027,7 +1027,7 @@ export class Ruins {
   /** 破舊但還掛著的布條／旗幟：加一點顏色，讓場景不那麼死氣沉沉 */
   _banners(rand) {
     const colors = [0xe8d7a8, 0xffd36b, 0xcfefff, 0xf2b4a8];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 6; i++) {
       const x = range(rand, -30, 30);
       const z = range(rand, -30, -12);
       const w = range(rand, 0.7, 1.8);

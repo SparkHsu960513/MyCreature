@@ -28,12 +28,12 @@ function slimeSurfacePoint(th, ph, out, lift = 1) {
   let y = Math.cos(ph);
   let z = sp * Math.sin(th);
 
-  y = Math.max(y * 0.57, -0.50) * 1.02;
+  y = Math.max(y * 0.54, -0.52) * 1.02;
 
-  const bulge = 1 - THREE.MathUtils.smoothstep(y, -0.65, 0.30);
-  const spread = 1 + bulge * 0.72;
+  const bulge = 1 - THREE.MathUtils.smoothstep(y, -0.70, 0.30);
+  const spread = 1 + bulge * 0.85;
   x *= spread;
-  z = z * spread * 1.05 + bulge * 0.06;
+  z = z * spread * 1.08 + bulge * 0.08;
 
   out.set(x * lift, y * lift, z * lift);
   return out;
@@ -95,17 +95,23 @@ export class SlimeCreature {
     this.commandBoost = 0;
 
     // ── 狩獵狀態機 ──────────────────────────────────────────────────
-    // phase: idle → lock（光罩）→ pull（牽引）→ charge（蓄電）
-    //        → shock（電擊）→ recover（回神）
+    // phase: idle → attract（吸引）→ drag（托拽）→ compress（壓扁）
+    //        → shock（定格爆炸）→ absorb（吸食變大）→ recover
     this.hunt = {
       phase: 'idle',
       t: 0,
-      cooldown: 7,
+      cooldown: 6,
       prey: null,
+      impactPrey: null,
       domePower: 0,
       beamPower: 0,
       lastTarget: new THREE.Vector3(),
     };
+
+    // 吸食成長：每次捕食會變大一點（有上限）
+    this.feedScale = 1;
+    this.feedTarget = 1;
+    this.feedPulse = 0;
     this.huntRig = new HuntRig(scene, glowTexture);
 
     // ── 軀體容器 ────────────────────────────────────────────────────
@@ -323,6 +329,8 @@ export class SlimeCreature {
       });
     }
 
+    // （觸手已移除）
+
     // ── 地上的黏液灘 + 接觸陰影 ────────────────────────────────────
     this.pool = createSlimePool({ radius: 3.6 });
     this.pool.mesh.position.set(this.pos.x, 0.012, this.pos.z);
@@ -406,6 +414,7 @@ export class SlimeCreature {
     if (this.hunt.phase === 'idle') return;
     if (this.hunt.prey) this.preyHerd?.release(this.hunt.prey);
     this.hunt.prey = null;
+    this.hunt.impactPrey = null;
     this.hunt.phase = 'idle';
     this.hunt.cooldown = Math.max(this.hunt.cooldown, 3.5);
     this.hunt.domePower = 0;
@@ -414,16 +423,32 @@ export class SlimeCreature {
     this.idleTimer = 0.8;
   }
 
+  /** 漫畫定格結束：獵物破裂爆開、主體進入吸食階段 */
+  finalizeImpact() {
+    const h = this.hunt;
+    if (h.impactPrey) {
+      const p = h.impactPrey.holder.position;
+      const burstPos = new THREE.Vector3(p.x, 0.45, p.z);
+      // 爆炸感再加強：多色火花與漣漪
+      this.sparks?.burst(burstPos, 0xffffff, 36);
+      this.sparks?.burst(burstPos, 0x66fff0, 26);
+      this.sparks?.burst(burstPos, 0xffc36a, 16);
+      this.sparks?.burst(burstPos, 0x111111, 18);
+      this.ripples?.spawn({ x: p.x, z: p.z }, 0xffffff);
+      this.ripples?.spawn({ x: p.x, z: p.z }, 0x66fff0);
+      this.preyHerd?.collapse(h.impactPrey, { explode: true });
+      h.impactPrey = null;
+    }
+    if (h.phase === 'shock') {
+      h.phase = 'absorb';
+      h.t = 0;
+    }
+  }
+
   /**
-   * 狩獵狀態機。
+   * 狩獵狀態機（精緻版）。
    *
-   * idle → lock → pull → charge → shock → recover → idle
-   *
-   *   lock   光罩從地面張開，把獵物關在裡面
-   *   pull   光束出現，把獵物慢慢拖向自己
-   *   charge 光束收緊、開始蓄電
-   *   shock  鋸齒狀電擊 + 整個畫面負片閃光，獵物被壓扁
-   *   recover 收回光罩，慢慢恢復
+   * attract → drag → compress → shock(定格爆炸) → absorb(吸食變大) → recover
    */
   _updateHunt(dt, time) {
     const h = this.hunt;
@@ -438,23 +463,23 @@ export class SlimeCreature {
         !this.split.active &&
         this.noticeTimer <= 0
       ) {
-        const prey = this.preyHerd.findHuntable(this.pos, 12);
+        const prey = this.preyHerd.findHuntable(this.pos, 13);
         if (prey) {
           h.prey = prey;
           this.preyHerd.claim(prey);
-          h.phase = 'lock';
+          h.phase = 'attract';
           h.t = 0;
           this.idleTimer = 99;
-          this.vel.multiplyScalar(0.2);
+          this.vel.multiplyScalar(0.15);
         } else {
-          h.cooldown = 2.2;
+          h.cooldown = 2.0;
         }
       }
       return;
     }
 
-    // 獵物如果中途消失（被移除），安全地收手
-    if (!h.prey && h.phase !== 'shock' && h.phase !== 'recover') {
+    // 獵物如果中途消失（爆炸定格/吸食/回神階段除外），安全地收手
+    if (!h.prey && !['shock', 'absorb', 'recover'].includes(h.phase)) {
       this._abortHunt();
       return;
     }
@@ -464,84 +489,131 @@ export class SlimeCreature {
     const preyPos = h.prey ? h.prey.holder.position : h.lastTarget;
     const aim = new THREE.Vector3(preyPos.x, 0.45, preyPos.z);
 
-    // 光束起點：體內核心的世界座標
     const from = new THREE.Vector3();
     this.core.getWorldPosition(from);
 
-    if (h.phase === 'lock') {
-      const t = Math.min(1, h.t / 1.15);
-      h.domePower = 0.35 + t * 0.7;
-      h.beamPower = 0;
+    if (h.phase === 'attract') {
+      // 吸引：張開光罩並慢慢把獵物往自己方向拉
+      const t = Math.min(1, h.t / 1.0);
+      h.domePower = 0.3 + t * 0.75;
+      h.beamPower = 0.15 + t * 0.35;
+      this.preyHerd.dragTo(h.prey, this.pos.x, this.pos.z, 1 - Math.exp(-dt * 0.55));
       h.lastTarget.set(aim.x, aim.y, aim.z);
 
-      if (h.t >= 1.15) {
-        h.phase = 'pull';
+      if (h.t >= 1.0) {
+        h.phase = 'drag';
         h.t = 0;
       }
-    } else if (h.phase === 'pull') {
-      const t = Math.min(1, h.t / 2.4);
-      h.domePower = 1.0 - t * 0.3;
-      h.beamPower = 0.3 + t * 0.55;
+    } else if (h.phase === 'drag') {
+      // 托拽：光束收緊，用力把獵物拽到身體前方
+      const t = Math.min(1, h.t / 1.35);
+      h.domePower = 1.0 - t * 0.25;
+      h.beamPower = 0.55 + t * 0.45;
 
-      // 拖到身體正前方
-      const frontDist = 2.1;
+      const frontDist = 1.55;
       const tx = this.pos.x + Math.sin(this.yaw) * frontDist;
       const tz = this.pos.z + Math.cos(this.yaw) * frontDist;
-      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * 1.6));
-
+      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * (2.2 + t * 2.5)));
       h.lastTarget.set(tx, 0.45, tz);
 
-      if (h.t >= 2.4) {
-        h.phase = 'charge';
+      this.wobble = Math.max(this.wobble, t * 0.4);
+
+      if (h.t >= 1.35) {
+        h.phase = 'compress';
         h.t = 0;
       }
-    } else if (h.phase === 'charge') {
-      h.beamPower = 1.0;
-      h.domePower = 0.6;
-      h.lastTarget.lerp(aim, 0.25);
+    } else if (h.phase === 'compress') {
+      // 壓扁：獵物貼在身體前被擠壓變形
+      h.domePower = 0.55;
+      h.beamPower = 0.85;
 
-      if (h.t >= 0.45) {
+      const frontDist = 1.25;
+      const tx = this.pos.x + Math.sin(this.yaw) * frontDist;
+      const tz = this.pos.z + Math.cos(this.yaw) * frontDist;
+      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * 6.0));
+      if (this.preyHerd.setCompress) this.preyHerd.setCompress(h.prey, Math.min(1, h.t / 0.55));
+      h.lastTarget.set(tx, 0.42, tz);
+
+      // 主體像咬合一樣擠壓
+      const press = Math.sin(h.t * 18) * 0.5 + 0.5;
+      this.landSquash = Math.max(this.landSquash, 0.4 + press * 0.5);
+      this.wobble = Math.max(this.wobble, 0.5);
+
+      if (h.t >= 0.55) {
         h.phase = 'shock';
         h.t = 0;
 
         this.huntRig.strike(from, aim.clone());
-        this.onImpact?.(1);
 
-        if (h.prey) this.preyHerd.collapse(h.prey);
+        const prey = h.prey;
+        h.impactPrey = prey;
         h.prey = null;
 
-        this.discharge(2.2);
-        this.landSquash = 1.4;
-        this.wobble = 1.6;
+        this.onImpact?.({ prey });
+
+        this.discharge(2.4);
+        this.landSquash = 1.6;
+        this.wobble = 1.8;
       }
     } else if (h.phase === 'shock') {
       h.beamPower = 0.12;
       h.domePower = 0;
-
+      // 定格期間 dt=0；finalizeImpact 會推進到 absorb
       if (h.t >= 0.4) {
-        h.phase = 'recover';
+        h.phase = 'absorb';
         h.t = 0;
       }
+    } else if (h.phase === 'absorb') {
+      // 吸食：把爆裂能量吸入體內，身體鼓脹變大
+      h.beamPower *= Math.exp(-dt * 6);
+      h.domePower = 0;
+
+      const t = Math.min(1, h.t / 1.15);
+      // 吸入時先鼓起再回落到更大的體型
+      const swell = Math.sin(t * Math.PI) * 0.22;
+      this.feedPulse = swell;
+      this.feedTarget = THREE.MathUtils.clamp(1 + (this.feedTarget - 1) + t * 0.0005, 1, 1.55);
+      // 持續往目標體型靠攏（每次捕食增加一點）
+      if (h.t < dt * 2) {
+        this.feedTarget = Math.min(1.55, this.feedTarget + 0.06);
+      }
+      this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.2));
+
+      this.wobble = Math.max(this.wobble, (1 - t) * 0.5);
+      this.dischargeTimer -= dt;
+      if (this.dischargeTimer <= 0) {
+        this.discharge(0.6);
+        this.dischargeTimer = 0.12;
+      }
+
+      this.huntRig.aimBeam(from, h.lastTarget, h.beamPower);
+
+      if (h.t >= 1.15) {
+        h.phase = 'recover';
+        h.t = 0;
+        this.huntRig.hideAll();
+      }
+      return;
     } else if (h.phase === 'recover') {
       h.beamPower *= Math.exp(-dt * 9);
       h.domePower *= Math.exp(-dt * 9);
+      this.feedPulse *= Math.exp(-dt * 4);
+      this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 3));
 
-      this.huntRig.aimBeam(from, h.lastTarget, h.beamPower);
-      this.huntRig.placeDome(h.lastTarget, 0.8, 0);
-
-      if (h.t >= 1.2) {
+      if (h.t >= 0.9) {
         h.phase = 'idle';
-        h.cooldown = 9 + Math.random() * 8;
+        h.cooldown = 7 + Math.random() * 6;
         this.state = 'idle';
-        this.idleTimer = 1.2 + Math.random() * 1.4;
+        this.idleTimer = 1.0 + Math.random() * 1.2;
         this.huntRig.hideAll();
       }
       return;
     }
 
-    // 光罩與光束的每幀更新（shock 階段不畫光罩，只留殘光）
-    if (h.phase !== 'shock') {
-      this.huntRig.placeDome(aim, 0.78 + h.domePower * 0.15, h.domePower);
+    // 光罩與光束的每幀更新
+    if (!['shock', 'absorb'].includes(h.phase)) {
+      const domeR = h.phase === 'compress' ? 0.95 : 0.78 + h.domePower * 0.15;
+      this.huntRig.placeDome(aim, domeR, h.domePower);
     }
     this.huntRig.aimBeam(from, h.phase === 'shock' ? h.lastTarget : aim, h.beamPower);
   }
@@ -745,41 +817,54 @@ export class SlimeCreature {
     // 點擊或落地的果凍餘震
     this.wobble *= Math.exp(-dt * 2.8);
 
-    // ── 4. 蠕動：身體上下起伏 + 往前拉伸 ─────────────────────────
-    this.walkPhase += dt * (1.5 + speed * 2.8);
+    // ── 4. 蠕動：身體上下起伏 + 往前拉伸（黏液蠕動，不是整塊平移）──
+    this.walkPhase += dt * (1.4 + speed * 3.2);
     this.bob =
-      Math.sin(this.walkPhase * 2.1) * 0.032 * speedNorm +
-      Math.sin(this.walkPhase * 1.13) * 0.014 +
-      Math.sin(time * 1.4) * 0.01;
+      Math.sin(this.walkPhase * 2.0) * 0.038 * speedNorm +
+      Math.sin(this.walkPhase * 3.1 + 0.8) * 0.018 * speedNorm +
+      Math.sin(this.walkPhase * 1.13) * 0.016 +
+      Math.sin(time * 1.4) * 0.012;
 
-    this.landSquash = Math.max(0, this.landSquash - dt * 3.0);
-    const squash = Math.sin(this.walkPhase * 2.1) * 0.045 * speedNorm + this.landSquash * 0.08;
+    this.landSquash = Math.max(0, this.landSquash - dt * 2.6);
+    const crawl = Math.sin(this.walkPhase * 2.0);
+    const crawl2 = Math.sin(this.walkPhase * 2.0 + 1.2);
+    const squash = crawl * 0.075 * speedNorm + this.landSquash * 0.10;
 
     this.group.position.set(this.pos.x, this.bob, this.pos.z);
 
     // 容器跟著（落後的）bodyYaw；軀體本身再轉向真正的移動方向，
     // 兩者之間的差就是黏液扭轉、被拖著走的來源
     this.bodyHolder.rotation.y = this.bodyYaw;
-    this.bodyHolder.rotation.x = -0.10 * speedNorm + Math.sin(this.walkPhase * 2.1) * 0.012;
-    this.bodyHolder.rotation.z = this.turnLean;
+    this.bodyHolder.rotation.x = -0.12 * speedNorm + crawl * 0.03 * speedNorm;
+    this.bodyHolder.rotation.z = this.turnLean + crawl2 * 0.04 * speedNorm;
 
-    // 史萊姆伸縮：前後拉長、左右收窄，外加點擊造成的果凍晃動
-    const stretch = this.stretch + this.wobble * 0.10;
+    // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹
+    this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.0));
+    this.feedPulse *= Math.exp(-dt * 3.5);
+    const grow = this.feedScale + this.feedPulse;
+
+    // 史萊姆伸縮：前後拉長、左右收窄，外加果凍晃動與蠕動波
+    const stretch = this.stretch + this.wobble * 0.12 + crawl * 0.06 * speedNorm;
     const splitWave = this.split.active ? Math.sin(Math.min(1, this.split.t) * Math.PI) : 0;
     this.body.mesh.rotation.y = wrapAngle(this.yaw - this.bodyYaw);
     this.body.mesh.scale.set(
-      this.bodyRadius * (1 - squash * 0.6) * (1 - stretch * 0.5) * (1 + splitWave * 0.6),
-      this.bodyRadius * (1 - squash * 0.9) * (1 + this.wobble * 0.05) * (1 - splitWave * 0.26),
-      this.bodyRadius * (1 + squash) * (1 + stretch) * (1 + splitWave * 0.14)
+      this.bodyRadius * grow * (1 - squash * 0.7) * (1 - stretch * 0.55) * (1 + splitWave * 0.6),
+      this.bodyRadius * grow * (1 - squash * 1.0) * (1 + this.wobble * 0.06) * (1 - splitWave * 0.26),
+      this.bodyRadius * grow * (1 + squash * 0.85) * (1 + stretch) * (1 + splitWave * 0.14)
     );
-    this.body.mesh.position.set(0, 0, -this.trailOffset);
+    // 前後流動感：像黏液一波波往前推
+    this.body.mesh.position.set(
+      Math.sin(this.walkPhase * 1.7) * 0.03 * speedNorm,
+      Math.sin(this.walkPhase * 2.6) * 0.015 * speedNorm,
+      -this.trailOffset + crawl * 0.06 * speedNorm
+    );
 
     this.skirt.mesh.scale.set(
-      1 + this.landSquash * 0.16 + splitWave * 0.22,
-      1,
-      1 + this.landSquash * 0.16 + stretch * 0.8 + splitWave * 0.18
+      (1 + this.landSquash * 0.18 + splitWave * 0.22 + Math.abs(crawl) * 0.06 * speedNorm) * grow,
+      1 * grow,
+      (1 + this.landSquash * 0.18 + stretch * 0.9 + splitWave * 0.18) * grow
     );
-    this.skirt.mesh.position.z = -this.trailOffset * 1.8;
+    this.skirt.mesh.position.z = -this.trailOffset * 1.9 + crawl * 0.04 * speedNorm;
 
     // ── 5. 著色器 / 機械 / 腺體動畫 ───────────────────────────────
     this.body.uniforms.uTime.value = time;
@@ -828,13 +913,13 @@ export class SlimeCreature {
         let sx = Math.sin(ph) * Math.cos(th);
         let sy = Math.cos(ph);
         let sz = Math.sin(ph) * Math.sin(th);
-        sy = Math.max(sy * 0.57, -0.50) * 1.02;
-        const bulge = 1 - THREE.MathUtils.smoothstep(sy, -0.65, 0.30);
-        const spread = 1 + bulge * 0.72;
+        sy = Math.max(sy * 0.54, -0.52) * 1.02;
+        const bulge = 1 - THREE.MathUtils.smoothstep(sy, -0.70, 0.30);
+        const spread = 1 + bulge * 0.85;
         g.sprite.position.set(
           sx * spread * this.bodyRadius,
           sy * this.bodyRadius,
-          sz * spread * 1.05 * this.bodyRadius
+          sz * spread * 1.08 * this.bodyRadius
         );
         g.sprite.scale.setScalar(0.16 + Math.random() * 0.34);
       }
@@ -860,13 +945,15 @@ export class SlimeCreature {
       if (arc.timer <= 0 && arc.life >= 1) {
         this._regenArc(arc);
         arc.life = 0;
-        arc.timer = 1.1 + Math.random() * 2.6;
+        arc.timer = 0.7 + Math.random() * 1.8;
       }
       if (arc.life < 1) {
         arc.life += dt / 0.16;
-        arc.line.material.opacity = Math.sin(Math.min(1, arc.life) * Math.PI) * 0.85;
+        arc.line.material.opacity = Math.sin(Math.min(1, arc.life) * Math.PI) * 0.95;
       }
     }
+
+    // （觸手動畫已移除）
 
     // 爬行時持續放電
     if (speed > 0.25) {
@@ -879,10 +966,10 @@ export class SlimeCreature {
 
     // ── 6. 黏液灘、爬行痕跡與陰影貼地 ─────────────────────────────
     this.pool.mesh.position.set(this.pos.x, 0.012, this.pos.z);
-    const poolPulse = 1 + speedNorm * 0.05 + Math.sin(time * 1.25) * 0.012;
+    const poolPulse = (1 + speedNorm * 0.05 + Math.sin(time * 1.25) * 0.012) * this.feedScale;
     this.pool.mesh.scale.setScalar(poolPulse);
     this.shadow.position.set(this.pos.x, 0.008, this.pos.z);
-    const shadowScale = 8.2 * (1 - this.bob * 1.4);
+    const shadowScale = 8.2 * this.feedScale * (1 - this.bob * 1.4);
     this.shadow.scale.setScalar(shadowScale);
 
     if (speed > 0.2) {

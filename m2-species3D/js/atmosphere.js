@@ -24,7 +24,7 @@ export class SunShafts {
       const uniforms = {
         uTime: { value: 0 },
         uSeed: { value: rand() * 20 },
-        uOpacity: { value: range(rand, 0.045, 0.115) },
+        uOpacity: { value: range(rand, 0.14, 0.28) },
         uColor: { value: new THREE.Color(color) },
       };
 
@@ -129,9 +129,9 @@ export class SunShafts {
     // 太陽本體：一顆很小但很亮的核心
     this.sunCore = new THREE.Sprite(
       new THREE.SpriteMaterial({
-        color: 0xfff4dc,
+        color: 0xfff8e6,
         transparent: true,
-        opacity: 0.95,
+        opacity: 1.0,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true,
@@ -139,16 +139,16 @@ export class SunShafts {
       })
     );
     this.sunCore.position.copy(this.sunPosition);
-    this.sunCore.scale.setScalar(11);
+    this.sunCore.scale.setScalar(18);
     this.sunCore.renderOrder = 1;
     this.group.add(this.sunCore);
 
     // 外圈：把太陽糊開一大片暖霧
     this.sunGlow = new THREE.Sprite(
       new THREE.SpriteMaterial({
-        color: 0xffd9a0,
+        color: 0xffe7b0,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.88,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true,
@@ -156,11 +156,11 @@ export class SunShafts {
       })
     );
     this.sunGlow.position.copy(this.sunPosition);
-    this.sunGlow.scale.setScalar(64);
+    this.sunGlow.scale.setScalar(96);
     this.sunGlow.renderOrder = 1;
     this.group.add(this.sunGlow);
 
-    this._sunGlowBase = 0.55;
+    this._sunGlowBase = 0.88;
   }
 
   setTexture(texture) {
@@ -214,11 +214,11 @@ export class Dust {
 
     const material = new THREE.PointsMaterial({
       map: texture ?? null,
-      color: 0xfff0d8,
-      size: 0.13,
+      color: 0xfff6e6,
+      size: 0.14,
       sizeAttenuation: true,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.62,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       fog: true,
@@ -265,9 +265,9 @@ export class Haze {
     for (let i = 0; i < count; i++) {
       const material = new THREE.SpriteMaterial({
         map: texture ?? null,
-        color: 0xffe3bb,
+        color: 0xfff0d0,
         transparent: true,
-        opacity: range(rand, 0.035, 0.075),
+        opacity: range(rand, 0.045, 0.085),
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true,

@@ -71,19 +71,30 @@ export function createSlimeBody({ radius = 1.12 } = {}) {
 
       float dispAt(vec3 p) {
         float t = uTime;
-        float n1 = noise(p * 1.45 + vec3(0.0, t * 0.30, t * 0.16));
-        float n2 = noise(p * 3.20 + vec3(t * 0.20, -t * 0.25, 0.0));
-        float n3 = noise(p * 6.60 + vec3(t * 0.33, 0.0, -t * 0.28));
+        float n1 = noise(p * 1.45 + vec3(0.0, t * 0.35, t * 0.18));
+        float n2 = noise(p * 3.10 + vec3(t * 0.24, -t * 0.28, 0.0));
+        float n3 = noise(p * 6.20 + vec3(t * 0.36, 0.0, -t * 0.30));
+
+        float ang = atan(p.z, p.x);
         float breathe = sin(t * 1.35) * 0.5 + 0.5;
-        float wave = sin(p.x * 3.2 - t * 4.6 + p.z * 2.4);
-        // 越靠底部，「垂墜」的幅度越大：像濃稠的膠往下沉
+        // 蠕動爬行波：一團團黏液從後往前推進，而不是整塊一起動
+        float crawl = sin(p.z * 5.2 - t * (3.2 + uWalk * 5.5) + sin(ang * 2.0 + t) * 0.8);
+        float crawl2 = sin(p.x * 3.6 + ang * 1.5 - t * 2.4);
+        // 各部位不同步的流動（避免像被子一樣整片平移）
+        float flow = sin(ang * 3.0 + t * 1.1 + p.y * 2.0) * 0.5
+                   + sin(ang * 7.0 - t * 1.7 + p.z * 1.5) * 0.5;
+
+        // 越靠底部，「垂墜」的幅度越大：像濃稠的膠往下沉、往外攤
         float sag = smoothstep(0.35, -0.75, p.y) * (0.5 + 0.5 * sin(t * 0.62 + p.x * 1.1));
-        return (n1 - 0.5) * 0.30
-             + (n2 - 0.5) * 0.10
-             + (n3 - 0.5) * 0.030
-             + wave * (0.008 + uWalk * 0.024)
-             + breathe * 0.018
-             + sag * 0.085;
+
+        return (n1 - 0.5) * 0.34
+             + (n2 - 0.5) * 0.14
+             + (n3 - 0.5) * 0.045
+             + crawl * (0.018 + uWalk * 0.055)
+             + crawl2 * (0.006 + uWalk * 0.018)
+             + flow * 0.022
+             + breathe * 0.020
+             + sag * 0.095;
       }
 
       void main() {
@@ -92,15 +103,14 @@ export function createSlimeBody({ radius = 1.12 } = {}) {
 
         vec3 np = p * (1.0 + d);
 
-        // 厚重感：高度只剩約 0.57，底部整片切平，
-        // 下緣像濃稠的芡汁一樣往外攤開——輪廓要是「一灘」而不是「一顆球」
-        np.y = max(np.y * 0.57, -0.50) * 1.02;
+        // 厚重黏液：壓扁貼地、底部攤開
+        np.y = max(np.y * 0.54, -0.52) * 1.02;
 
-        float bulge = smoothstep(0.30, -0.65, np.y);
-        float spread = 1.0 + bulge * 0.72;
+        float bulge = smoothstep(0.30, -0.70, np.y);
+        float spread = 1.0 + bulge * 0.85;
         np.x *= spread;
-        np.z *= spread * 1.05;
-        np.z += bulge * 0.06;
+        np.z *= spread * 1.08;
+        np.z += bulge * 0.08;
 
         // 用相鄰取樣近似位移後的法線，讓凹凸真的有光影
         vec3 tangent = cross(normal, vec3(0.0, 1.0, 0.0));
@@ -152,46 +162,51 @@ export function createSlimeBody({ radius = 1.12 } = {}) {
         float tint = 0.5 + 0.5 * sin(uTime * 0.55 + vPosW.x * 1.1 + vPosW.z * 0.85);
         vec3 edge = mix(cyan, amber, tint * 0.66);
 
-        // 深墨綠的膠質本體：凹凸的地方顏色深淺不同
-        vec3 deepGel = vec3(0.006, 0.032, 0.027);
-        vec3 bodyGel = vec3(0.028, 0.145, 0.108);
+        // 毒液感：深黑油亮的共生膠體，表面像濕黏的瀝青/黑曜
+        vec3 deepGel = vec3(0.015, 0.020, 0.022);
+        vec3 bodyGel = vec3(0.045, 0.055, 0.060);
         vec3 col = mix(deepGel, bodyGel, smoothstep(-0.22, 0.22, vDisp));
 
-        // 濃稠膠體裡的不均勻團塊：像還沒攪開的芡，讓表面不是一片平滑的綠
-        float mott = noise(vec3(vLocal.xz * 2.6, vLocal.y * 2.2 + uTime * 0.10));
-        float mott2 = noise(vec3(vLocal.xz * 7.0 - uTime * 0.05, vLocal.y * 5.0));
-        col = mix(col, deepGel * 1.25, mott * 0.38);
-        col += bodyGel * mott2 * 0.10;
+        // 黏稠流動的不均勻團塊：像拉絲的黑色黏液
+        float mott = noise(vec3(vLocal.xz * 2.6, vLocal.y * 2.2 + uTime * 0.12));
+        float mott2 = noise(vec3(vLocal.xz * 7.0 - uTime * 0.06, vLocal.y * 5.0));
+        col = mix(col, vec3(0.008, 0.010, 0.012), mott * 0.45);
+        col += vec3(0.05, 0.06, 0.065) * mott2 * 0.12;
 
-        // 內部透光：下半部較薄，被體內的暖色腺體從裡面照出來
+        // 內部透光：電能在黏液裡竄動
         float inner = smoothstep(0.55, -0.80, vLocal.y);
-        col += vec3(0.20, 0.095, 0.028) * inner * 0.62;
+        float vein = 0.5 + 0.5 * sin(vLocal.x * 7.0 + vLocal.y * 5.0 - uTime * 3.2 + mott * 6.0);
+        col += vec3(0.05, 0.22, 0.20) * inner * (0.22 + vein * 0.55);
+        col += vec3(0.18, 0.08, 0.02) * inner * (0.5 + 0.5 * sin(uTime * 2.0 + vLocal.z * 4.0)) * 0.18;
 
-        // 邊緣的青橘光收斂很多：之前太像發光的輪廓線，現在只留一點點濕邊
-        col += edge * fres * 0.80;
-        col += amber * sun * 0.09;
-        col += cyan * rim * 0.08;
+        // 邊緣濕亮色澤與電光
+        col += edge * fres * 0.55;
+        col += amber * sun * 0.14;
+        col += cyan * rim * 0.12;
+        col += cyan * pow(fres, 3.0) * vein * 0.35;
 
-        // 濕亮：一層寬的油光 + 一層很尖的鏡面反光
+        // 毒液般的強烈濕亮高光（油膜反光）
         vec3 H = normalize(sunDir + V);
-        float gloss = pow(max(dot(N, H), 0.0), 16.0);
-        float spec = pow(max(dot(N, H), 0.0), 130.0);
-        col += vec3(0.95, 0.80, 0.55) * gloss * 0.10;
-        col += vec3(0.80, 1.0, 0.96) * spec * 0.55;
+        float gloss = pow(max(dot(N, H), 0.0), 12.0);
+        float spec = pow(max(dot(N, H), 0.0), 140.0);
+        float spec2 = pow(max(dot(N, normalize(rimDir + V)), 0.0), 90.0);
+        col += vec3(1.0, 0.96, 0.85) * gloss * 0.22;
+        col += vec3(1.0, 0.98, 0.92) * spec * 0.95;
+        col += vec3(0.55, 0.95, 1.0) * spec2 * 0.28;
 
-        // 順著身體往下流的黏液條紋（濕亮的縱向反光）
+        // 黏液拉絲條紋
         float ang = atan(vLocal.z, vLocal.x);
-        float stripe = 0.5 + 0.5 * sin(ang * 10.0 + sin(vLocal.y * 2.6 + uTime * 0.32) * 2.2);
-        float streak = pow(stripe, 4.0) * smoothstep(0.55, -0.35, vLocal.y);
-        col += vec3(0.10, 0.50, 0.42) * streak * 0.16;
+        float stripe = 0.5 + 0.5 * sin(ang * 10.0 + sin(vLocal.y * 2.6 + uTime * 0.35) * 2.2);
+        float streak = pow(stripe, 3.5) * smoothstep(0.55, -0.35, vLocal.y);
+        col += vec3(0.08, 0.10, 0.11) * streak * 0.25;
 
-        // 披肩般的行進波亮帶
+        // 行進波亮帶
         float band = smoothstep(0.70, 1.0, sin(vLocal.z * 4.2 + vLocal.y * 2.0 - uTime * 5.0) * 0.5 + 0.5);
-        col += edge * band * (0.04 + uWalk * 0.08);
+        col += edge * band * (0.05 + uWalk * 0.10);
 
-        // 邊緣越斜越透明，輪廓才不會像一條畫上去的線
-        float alpha = 0.62 + (1.0 - fres) * 0.30;
-        alpha *= 0.94 + mott * 0.06;
+        // 邊緣濕潤透明感
+        float alpha = 0.82 + (1.0 - fres) * 0.14;
+        alpha *= 0.95 + mott * 0.04;
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -241,28 +256,30 @@ export function createSlimePool({ radius = 3.2 } = {}) {
         float r = length(p);
         float ang = atan(p.y, p.x);
 
-        // 不規則、會蠕動的邊緣
-        float wob = sin(ang * 5.0 + uTime * 1.1) * 0.055
-                  + sin(ang * 9.0 - uTime * 0.8) * 0.03
-                  + (noise(vec3(p * 3.0, uTime * 0.22)) - 0.5) * 0.10;
+        // 黏稠蠕動邊緣：像攤開的黑色黏液在緩慢流動
+        float wob = sin(ang * 5.0 + uTime * 1.2) * 0.07
+                  + sin(ang * 9.0 - uTime * 0.9) * 0.045
+                  + sin(ang * 14.0 + uTime * 1.6) * 0.02
+                  + (noise(vec3(p * 3.2, uTime * 0.26)) - 0.5) * 0.14;
 
         float rr = r + wob;
-        float body = 1.0 - smoothstep(0.30, 1.02, rr);
-        float rim = smoothstep(0.78, 0.93, rr) * (1.0 - smoothstep(0.93, 1.05, rr));
+        float body = 1.0 - smoothstep(0.28, 1.04, rr);
+        float rim = smoothstep(0.76, 0.93, rr) * (1.0 - smoothstep(0.93, 1.06, rr));
 
-        // 濃稠的漩渦：沿著半徑慢慢轉
-        float swirl = 0.5 + 0.5 * sin(ang * 7.0 - r * 9.0 + uTime * 0.6);
-        float swirl2 = 0.5 + 0.5 * sin(ang * 13.0 + r * 15.0 - uTime * 0.9);
+        // 濃稠漩渦與拉絲
+        float swirl = 0.5 + 0.5 * sin(ang * 7.0 - r * 9.0 + uTime * 0.7);
+        float swirl2 = 0.5 + 0.5 * sin(ang * 13.0 + r * 15.0 - uTime * 1.0);
 
-        // 表面浮著的氣泡：亮亮的小圓點
         float bubbleN = noise(vec3(p * 5.5, uTime * 0.10));
-        float bubble = smoothstep(0.74, 0.92, bubbleN) * body;
+        float bubble = smoothstep(0.76, 0.93, bubbleN) * body;
 
-        vec3 col = mix(vec3(0.008, 0.034, 0.030), vec3(0.020, 0.300, 0.250), rim * 0.55);
-        col += vec3(0.055, 0.150, 0.125) * (swirl * 0.55 + swirl2 * 0.25) * body;
-        col += vec3(0.10, 0.62, 0.55) * bubble * 0.42;
+        vec3 base = vec3(0.03, 0.035, 0.04);
+        vec3 col = mix(base, vec3(0.06, 0.07, 0.075), swirl * 0.5);
+        col += vec3(0.05, 0.22, 0.20) * rim * 0.45;
+        col += vec3(0.07, 0.30, 0.26) * (swirl * 0.4 + swirl2 * 0.2) * body;
+        col += vec3(0.12, 0.55, 0.48) * bubble * 0.35;
 
-        float alpha = body * (0.62 + bubble * 0.20) + rim * 0.16;
+        float alpha = body * (0.70 + bubble * 0.18) + rim * 0.18;
         gl_FragColor = vec4(col, alpha);
       }
     `,
