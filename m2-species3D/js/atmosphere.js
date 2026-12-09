@@ -86,10 +86,10 @@ export class SunShafts {
             float streak = noise(vec2(vUv.x * 7.0 + uSeed * 13.0, vUv.y * 2.6 - uTime * 0.045));
             streak = 0.42 + streak * 0.85;
 
-            // 細碎的灰塵顆粒感
-            float grit = noise(vec2(vUv.x * 26.0 - uTime * 0.02, vUv.y * 11.0 + uSeed * 7.0));
+            // 用輕量三角波補細微光絲感，省去第二層 2D noise
+            float grit = 0.5 + 0.5 * sin(vUv.x * 42.0 - uTime * 0.08 + vUv.y * 12.0 + uSeed);
 
-            float alpha = uOpacity * facing * ends * streak * (0.65 + grit * 0.6);
+            float alpha = uOpacity * facing * ends * streak * (0.72 + grit * 0.45);
             // 光束中心再補一條比較亮的核心，讓光有「穿透」的感覺
             alpha += uOpacity * pow(facing, 5.0) * ends * 0.3;
             gl_FragColor = vec4(uColor, alpha);
@@ -107,7 +107,7 @@ export class SunShafts {
 
       const length = range(rand, 70, 115);
       const radius = range(rand, 4.5, 11.0);
-      const mesh = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 20, 1, true), material);
+      const mesh = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 12, 1, true), material);
       mesh.scale.set(radius, length, radius);
       mesh.position.y = -length / 2;
       mesh.renderOrder = 1;

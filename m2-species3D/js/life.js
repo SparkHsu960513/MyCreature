@@ -295,6 +295,39 @@ export class BackgroundLife {
     return item;
   }
 
+  /** 發波吸引：把周遭的小個體吸引過來，在主角周圍環繞聚集（不捕食） */
+  attractByWave(x, z, maxDist = 16.0, orbitDist = 3.0, dt = 0.016) {
+    for (const item of this.all) {
+      if (item.claimed) continue;
+      if (item.state !== 'migrate' && item.state !== 'offspring' && item.state !== 'wander') continue;
+      if (item.state === 'offspring' && item.stateTime < 2.0) continue;
+
+      const p = item.holder.position;
+      const dx = x - p.x;
+      const dz = z - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > maxDist || d < 0.001) continue;
+
+      if (d > orbitDist) {
+        // 被波動吸引，快步向發波者靠近
+        const pull = (1.35 + (1 - d / maxDist) * 1.1) * dt;
+        p.x += (dx / d) * pull;
+        p.z += (dz / d) * pull;
+        item.dir = dx >= 0 ? 1 : -1;
+      } else {
+        // 抵達聚集圈後，沿切線緩慢繞圈並保持在周圍聆聽波動
+        const tx = -dz / d;
+        const tz = dx / d;
+        const orbitSpd = 0.85 * dt;
+        p.x += tx * orbitSpd;
+        p.z += tz * orbitSpd;
+        item.dir = tx >= 0 ? 1 : -1;
+      }
+      // 聚集期間暫緩離開邊界消失
+      item.stateTime = Math.min(item.stateTime, 2.5);
+    }
+  }
+
   // ── 給主生物查詢：附近可獵捕的個體 ─────────────────────────────
   findHuntable(position, maxDist = 12) {
     let best = null;

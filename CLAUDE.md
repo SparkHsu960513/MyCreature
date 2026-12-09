@@ -676,3 +676,45 @@
   - GitHub push 後點開確認可翻頁預覽。
   - 簡報做重點不讀逐字稿。
 
+---
+
+## 2026-12-09 — 3D 版流暢度優化、黏液質感重構與水母移動感實作
+
+### 1. 討論與規劃（研究先行）
+- 使用者提出四大優化需求：
+  1. 3D 生物操作與畫面太卡，需更流暢。
+  2. 黏液質感怪異，希望移動時更有水母的感覺。
+  3. 設計更多有趣的待機動作。
+  4. 為生物設計聲音效果（經研究比較 Web Audio API、Tone.js、Howler.js 後，規劃以零依賴的原生 Web Audio API 即時合成為主）。
+- 依使用者指示建立給 AI 閱讀的專屬技術備忘清單：[`m2-species3D/TODO.md`](m2-species3D/TODO.md)，並先完成第 1、2 項。
+
+### 2. 第 1 項：卡頓根因排查與效能優化
+- **修正滑鼠拖曳煞車 Bug**：原本 `main.js` 拖曳時每 70ms 呼叫 `setDestination()`，都會重設 `creature.js` 的 `noticeTimer`（0.18~0.5s），導致生物在拖曳時不斷被煞車停頓。改為區分 `{ isDrag }`，只有從 `idle` 初次點擊喚醒時給 0.06s 極短蓄力頓點，拖曳過程平滑追蹤目標。
+- **背景動畫三層化（方案 B：`ruins.js` 重構）**：
+  - **遠景層（Far）**：以 `makeSkylineLayerTexture()` 繪製 2 張帶透明霧化層次的遠景城市剪影平面，取代原本幾十棟 3D 塔樓與天線。
+  - **中景層（Mid）**：保留斷橋、冷卻塔、巨環與塔式吊車等立體光影結構，並以 `BatchBuilder`（`InstancedMesh`）依材質合併方塊、圓柱與鋼樑。
+  - **近景層（Near）**：活動區邊緣 140 顆碎石與 24 叢雜草全部合批進 `InstancedMesh`。
+- **GPU 與 Draw Call 減負**：
+  - `main.js`：DPR 上限調為 `1.15`、改用 `PCFShadowMap`、陰影貼圖調整為 `768×768`、凍結靜態廢墟 `ruins.group` 矩陣（`matrixAutoUpdate = false`），減少 `Dust`（360→220）與 `SunShafts`（7→5）。
+  - `ground.js` & `atmosphere.js`：精簡全螢幕地面與光束著色器的 `noise()` 層數。
+  - `creature.js`：將 `update()` / `_updateHunt()` / `discharge()` / `_regenArc()` 改為重複使用 `_tmpV1` / `_tmpV2`，避免每幀配置向量垃圾。
+
+### 3. 第 2 項：水母果凍質感重構與脈衝推進（Bell Pulse）
+- **`js/slime.js`**：
+  - `createSlimeBody` 改用平滑的 `SphereGeometry(1, 40, 26)`，去除原本每頂點 5 次 3D Noise 的碎塊泥餅感；改以平滑三角波＋單層低頻有機擾動塑造「水母傘帽 + 波浪外張裙緣」，並提高中心透光度以清楚展現內部齒輪與發光腺體。
+  - `createSlimeSkirt` 改造為無硬邊接縫的水母內傘曳尾薄紗（上下端漸層羽化，移動時隨 `uDrag` 向後拖曳擺動）。
+  - 新增 `uPulse`、`uDrag` 與 `pool` 的 `uLift` uniform 連動傘帽收放與地面黏液灘反饋。
+- **`js/creature.js`**：
+  - 實作 `pulsePhase` 推進節奏（舒張蓄力 → 傘帽收縮噴射加速 → 慣性滑行拖尾），連動身體前傾浮升（`bob`、`bodyHolder.rotation.x`）與內部齒輪同步加速咬合。
+
+### 4. 第 3 項：回顧世界觀並實作三大待機特殊行為
+- **世界觀與物種設定回顧**：對照 `RULES.md`（5,000 A.H. 晝夜劇變、電能代謝、聚合物充放電硬化、伏擊掠食植態）與 `CLAUDE.md` 先前暫存的「非牛頓流體自動解體再重組」，將三種待機動作整合進 `m2-species3D`：
+  1. **解體四散 → 聚合成球 → 恢復黏液 (`disassemble`)**：`slime.js` 新增 `uScatter`、`uBall` uniform；`creature.js` 新增 10 塊 `shards` 與齒輪/腺體/核心四散向量，先加速顫抖後向外炸散懸浮，再磁力吸聚成高速自轉亮球後融回水母形態。
+  2. **支高硬化冬眠 (`hibernate`)**：`slime.js` 新增 `uDormant` uniform，將傘帽抽高收窄硬化為深黑啞光晶柱、關閉濕亮高光與發光腺體、齒輪停轉僅留微弱心跳閃爍，甦醒後恢復軟化。
+  3. **發光誘餌陷阱捕食 (`lure_trap`)**：`creature.js` 建立發光誘餌球與連接細絲，伏擊時壓低潛伏；`life.js` 新增 `lureNearby()` 讓周遭 `migrate`/`offspring` 個體受誘餌吸引靠近，進入捕捉距離立即觸發突襲並銜接狩獵壓制與電擊。
+- **操作整合**：待機時自動輪替觸發，並於 `main.js` 加入快捷鍵 `1` / `2` / `3` 供課堂展示即時預覽；點擊地面或本體會立即平滑中斷動作。
+
+### 5. 下一步規劃
+- 依使用者節奏接續實作 `m2-species3D/TODO.md` 第 4 項（原生 Web Audio API 程式合成生物音效）。
+
+

@@ -25,14 +25,14 @@ const renderer = new THREE.WebGLRenderer({
   antialias: true,
   powerPreference: 'high-performance',
 });
-// 效能優先：DPR 太高時填充率會暴增，1.25 在大多數螢幕上仍夠清晰
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+// 效能優先：DPR 上限 1.15 + PCFShadowMap 可大幅減輕高解析螢幕像素與陰影負擔
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.15));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.38;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 
 // ── 場景 ──────────────────────────────────────────────────────────────
 const scene = new THREE.Scene();
@@ -65,16 +65,15 @@ scene.add(hemi);
 const keyLight = new THREE.DirectionalLight(0xfff8e4, 5.2);
 keyLight.position.copy(sunDirection).multiplyScalar(72);
 keyLight.castShadow = true;
-keyLight.shadow.mapSize.set(1024, 1024);
-keyLight.shadow.camera.left = -42;
-keyLight.shadow.camera.right = 42;
-keyLight.shadow.camera.top = 42;
-keyLight.shadow.camera.bottom = -42;
+keyLight.shadow.mapSize.set(768, 768);
+keyLight.shadow.camera.left = -36;
+keyLight.shadow.camera.right = 36;
+keyLight.shadow.camera.top = 36;
+keyLight.shadow.camera.bottom = -36;
 keyLight.shadow.camera.near = 1;
-keyLight.shadow.camera.far = 210;
+keyLight.shadow.camera.far = 190;
 keyLight.shadow.bias = -0.0008;
 keyLight.shadow.normalBias = 0.04;
-keyLight.shadow.radius = 2;
 scene.add(keyLight);
 scene.add(keyLight.target);
 
@@ -110,20 +109,31 @@ scene.add(ruins.group);
 const debris = new FloatingDebris({ materials: ruins.materials, seed: 20261113, count: 16 });
 scene.add(debris.group);
 
-// 讓主要結構投影子；小型裝飾（草、布條、細電纜等）不投影以節省效能
+// 讓主要結構投影子；小型裝飾與極遠方剪影圖層不投影以節省效能，並凍結靜態廢墟矩陣
+ruins.group.updateMatrixWorld(true);
+const _tmpSize = new THREE.Vector3();
+const _tmpWorldPos = new THREE.Vector3();
 for (const root of [ruins.group, debris.group]) {
+  const isStaticRuins = root === ruins.group;
   root.traverse((obj) => {
+    if (isStaticRuins) {
+      obj.matrixAutoUpdate = false;
+      obj.updateMatrix();
+    }
     if (!obj.isMesh) return;
+    if (obj.userData?.keepShadow) return;
     obj.receiveShadow = true;
     const geo = obj.geometry;
     const box = geo?.boundingBox || (geo?.computeBoundingBox(), geo?.boundingBox);
     let big = true;
     if (box) {
-      const s = box.getSize(new THREE.Vector3());
-      const maxS = Math.max(s.x, s.y, s.z) * (obj.scale?.x || 1);
-      big = maxS > 1.4;
+      box.getSize(_tmpSize);
+      const maxS = Math.max(_tmpSize.x, _tmpSize.y, _tmpSize.z) * (obj.scale?.x || 1);
+      big = maxS > 1.6;
     }
-    obj.castShadow = big && !obj.isSprite;
+    obj.getWorldPosition(_tmpWorldPos);
+    const nearPlayArea = _tmpWorldPos.z > -44;
+    obj.castShadow = big && nearPlayArea && !obj.isSprite;
   });
 }
 
@@ -132,11 +142,11 @@ const life = new BackgroundLife({ glowTexture });
 scene.add(life.group);
 
 // ── 陽光光束與灰塵 ────────────────────────────────────────────────────
-const shafts = new SunShafts({ count: 7, color: 0xffe8b8, sunPosition });
+const shafts = new SunShafts({ count: 5, color: 0xffe8b8, sunPosition });
 shafts.setTexture(glowTexture);
 scene.add(shafts.group);
 
-const dust = new Dust({ count: 360, texture: glowTexture });
+const dust = new Dust({ count: 220, texture: glowTexture });
 scene.add(dust.points);
 
 // ── 貼地霧帶：把前景、中景、遠景分層 ──────────────────────────────────
@@ -215,11 +225,11 @@ function groundPointFromEvent(event) {
 
 function commandAt(event, force = false) {
   const now = performance.now();
-  if (!force && now - lastCommand < 70) return;
+  if (!force && now - lastCommand < 50) return;
   const p = groundPointFromEvent(event);
   if (!p) return;
   lastCommand = now;
-  creature.setDestination(p.x, p.z);
+  creature.setDestination(p.x, p.z, { isDrag: !force });
 }
 
 canvas.addEventListener('contextmenu', (event) => {
@@ -272,6 +282,13 @@ canvas.addEventListener('pointerup', releasePointer);
 canvas.addEventListener('pointercancel', releasePointer);
 window.addEventListener('blur', () => releasePointer());
 
+// 快捷鍵 1 / 2 / 3：可直接預覽待機三種特殊動作（也會在待機時自動輪替）
+window.addEventListener('keydown', (event) => {
+  if (event.key === '1') creature.startIdleAction('disassemble');
+  else if (event.key === '2') creature.startIdleAction('hibernate');
+  else if (event.key === '3') creature.startIdleAction('lure_trap');
+});
+
 canvas.addEventListener(
   'wheel',
   (event) => {
@@ -286,7 +303,7 @@ canvas.addEventListener(
 function onResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.15));
   renderer.setSize(window.innerWidth, window.innerHeight);
 }
 window.addEventListener('resize', onResize);

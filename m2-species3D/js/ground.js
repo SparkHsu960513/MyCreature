@@ -54,37 +54,38 @@ export function createGround({ size = 200 } = {}) {
         vec2 p = vPosW.xz;
         float dist = length(p);
 
-        // ── 被陽光曬暖的水泥地 + 泥土 ───────────────────────────────
-        float n = noise(p * 0.28) * 0.55
-                + noise(p * 1.15) * 0.28
-                + noise(p * 4.2) * 0.12
-                + noise(p * 11.0) * 0.05;
+        // 精簡雜訊層數以降低全螢幕像素著色成本，同時保留水泥、砂土與裂縫層次
+        float nLow = noise(p * 0.24);
+        float nMid = noise(p * 1.15);
+        float nHigh = noise(p * 4.8);
+        float nFine = noise(p * 13.5);
+
+        float n = nLow * 0.52 + nMid * 0.30 + nHigh * 0.13 + nFine * 0.05;
         vec3 col = vec3(0.60, 0.58, 0.52) + n * 0.06;
 
         // 曬乾的土色斑
-        float sand = smoothstep(0.40, 0.84, noise(p * 0.22 + 9.0));
-        col = mix(col, vec3(0.72, 0.66, 0.54), sand * 0.45);
+        float sand = smoothstep(0.42, 0.84, nLow);
+        col = mix(col, vec3(0.72, 0.66, 0.54), sand * 0.44);
 
         // 裂縫間長出來的薄薄苔綠：陽光感很重要的來源
-        float moss = smoothstep(0.62, 0.92, noise(p * 0.55 + 4.0)) * smoothstep(0.45, 0.75, noise(p * 1.8 - 2.0));
+        float moss = smoothstep(0.58, 0.90, noise(p * 0.55 + 4.0)) * smoothstep(0.42, 0.76, nMid);
         col = mix(col, vec3(0.46, 0.58, 0.34), moss * 0.32);
 
         // 細碎砂礫
-        float grit = smoothstep(0.72, 0.94, noise(p * 9.0 + 13.0));
+        float grit = smoothstep(0.70, 0.92, nFine);
         col *= 1.0 - grit * 0.10;
-        col += vec3(0.10, 0.10, 0.08) * smoothstep(0.9, 0.99, noise(p * 26.0)) * 0.35;
+        col += vec3(0.10, 0.10, 0.08) * smoothstep(0.86, 0.98, nFine) * 0.28;
 
         // 龜裂的縫
-        float crackField = noise(p * 0.14 + 7.0);
-        float crackLine = smoothstep(0.030, 0.0, abs(noise(p * 0.62 + 3.0) - 0.5));
-        col *= 1.0 - crackLine * smoothstep(0.5, 0.8, crackField) * 0.22;
+        float crackLine = smoothstep(0.032, 0.0, abs(nMid - 0.5));
+        col *= 1.0 - crackLine * smoothstep(0.46, 0.78, nLow) * 0.22;
 
         // ── 舊地磚的接縫：只在近中景若隱若現 ───────────────────────
         vec2 gridUV = abs(fract(p * 0.25) - 0.5);
         float line = min(gridUV.x, gridUV.y);
         float grid = smoothstep(0.013, 0.0, line);
         float gridFade = smoothstep(42.0, 7.0, dist) * smoothstep(4.0, 16.0, dist);
-        float gridBreak = smoothstep(0.25, 0.62, noise(p * 0.9 + 5.0));
+        float gridBreak = smoothstep(0.28, 0.62, nMid);
         col += vec3(0.16, 0.15, 0.13) * grid * gridFade * gridBreak * 0.35;
 
         // ── 陽光照下來的暖色 ───────────────────────────────────────
@@ -97,9 +98,9 @@ export function createGround({ size = 200 } = {}) {
         col += vec3(0.12, 0.11, 0.08) * smoothstep(18.0, 3.0, dist);
 
         // ── 遠處薄霧：融入晴空 ─────────────────────────────────────
-        float dustNoise = noise(p * 0.075 + vec2(uTime * 0.003, 0.0));
+        float dustWave = 0.5 + 0.5 * sin(p.x * 0.09 + uTime * 0.04 + nLow * 3.0);
         float haze = smoothstep(18.0, 78.0, dist);
-        col = mix(col, uFogColor * (0.95 + dustNoise * 0.18), haze * 0.78);
+        col = mix(col, uFogColor * (0.95 + dustWave * 0.14), haze * 0.78);
 
         gl_FragColor = vec4(col, 1.0);
       }
