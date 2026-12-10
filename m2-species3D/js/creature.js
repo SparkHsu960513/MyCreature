@@ -61,6 +61,10 @@ export class SlimeCreature {
     this.trail = trail;
     this.preyHerd = preyHerd;
     this.onImpact = onImpact;
+    this.sound = null; // 由 main.js 注入；聲音開關關閉時不會建立音訊
+    this._soundHuntPhase = 'idle';
+    this._soundIdleType = 'none';
+    this._soundWaveFired = false;
 
     this.pos = new THREE.Vector3(0, 0, 0.8);
     this.vel = new THREE.Vector3();
@@ -81,10 +85,14 @@ export class SlimeCreature {
     // 暫存向量，避免 update() 每幀建立新物件造成 GC 抖動
     this._tmpV1 = new THREE.Vector3();
     this._tmpV2 = new THREE.Vector3();
+    this._tmpV3 = new THREE.Vector3();
 
-    // ── 待機特殊行為狀態機（解體重組 / 支高冬眠 / 誘餌陷阱） ─────────
+    // ── 待機特殊行為狀態機（解體重組 / 支高冬眠 / 發波吸引） ─────────
+    // 解體是「狀態切換」：按一次散開後會一直維持，直到再按一次才重組。
     this.idleAction = {
-      type: 'none', // 'none' | 'disassemble' | 'hibernate' | 'lure_trap'
+      type: 'none', // 'none' | 'disassemble' | 'hibernate' | 'attract'
+      mode: 'none', // 解體用：'scatter'（散開）| 'rest'（維持散落）| 'gather'（重組）
+      after: null, // 重組完成後要接續的行為（例如 'attract'）
       t: 0,
       duration: 0,
       cooldown: 4.0,
@@ -92,13 +100,22 @@ export class SlimeCreature {
       burstDone: false,
       snapDone: false,
       wakeDone: false,
-      lureTimer: 0,
+      waveTimer: 0,
+      reformDone: false,
+      bursting: false,
+      burstFired: false,
+      burstT: 0,
     };
     this.dormantPower = 0;
     this.ballPower = 0;
     this.scatterPower = 0;
+    this.beaconPower = 0;
     this.ambushPower = 0;
     this.scatterOffset = 0;
+    this.pendingMove = null;
+
+    // 發波時的肢體動作：waveShape 為「吸氣收緊（+1）↔ 綻放外張（-0.6）」的連續值
+    this.waveShape = 0;
 
     this.dischargeTimer = 0.4;
     this.trailTimer = 0;
@@ -222,6 +239,9 @@ export class SlimeCreature {
         tumbleX: 0.35 + Math.random() * 0.5,
         tumbleY: 0.3 + Math.random() * 0.55,
         tumbleZ: 0.2 + Math.random() * 0.4,
+        land: new THREE.Vector3(sd.x * 2.2, -0.60 + Math.random() * 0.06, sd.z * 2.2),
+        landSpinX: (Math.random() - 0.5) * Math.PI * 2,
+        landSpinY: (Math.random() - 0.5) * Math.PI * 2,
       });
     }
 
@@ -275,6 +295,11 @@ export class SlimeCreature {
         base: g.size,
         basePos: new THREE.Vector3(g.x, g.y, g.z),
         scatterDir: new THREE.Vector3(g.x >= 0 ? 1 : -1, 0.55, (Math.random() - 0.5) * 1.2).normalize(),
+        land: new THREE.Vector3(
+          (g.x >= 0 ? 1 : -1) * (1.8 + Math.random() * 0.7),
+          -0.58 + Math.random() * 0.05,
+          (Math.random() - 0.5) * 2.6
+        ),
       });
     }
 
@@ -290,6 +315,7 @@ export class SlimeCreature {
       })
     );
     this.coreBasePos = new THREE.Vector3(-0.05, -0.02, 0.1);
+    this.coreLand = new THREE.Vector3(0.75, -0.55, -0.45);
     this.core.position.copy(this.coreBasePos);
     this.core.renderOrder = 4;
     this.bodyHolder.add(this.core);
@@ -313,78 +339,46 @@ export class SlimeCreature {
       this.bodyHolder.add(mesh);
 
       const ang = (i / 10) * TAU + Math.random() * 0.4;
+      const dist = 1.25 + Math.random() * 1.45;
       this.shards.push({
         mesh,
         dir: new THREE.Vector3(Math.cos(ang), 0.28 + Math.random() * 0.75, Math.sin(ang)).normalize(),
-        dist: 1.35 + Math.random() * 1.35,
+        dist,
+        // 落地點：以身體中心為原點，往外散開後落到地面（bodyHolder 原點高度 0.68）
+        land: new THREE.Vector3(
+          Math.cos(ang) * dist,
+          -0.60 + Math.random() * 0.05,
+          Math.sin(ang) * dist
+        ),
+        arc: 0.45 + Math.random() * 0.55,
+        spinX: (Math.random() - 0.5) * 7.5,
+        spinY: (Math.random() - 0.5) * 8.5,
         baseScale: 0.65 + Math.random() * 0.75,
         phase: Math.random() * TAU,
       });
     }
 
-    // ── 陷阱誘惑捕食用的發光誘餌（伏擊時往前延伸） ────────────────
-    this.lureGroup = new THREE.Group();
-    this.lureGroup.visible = false;
-    scene.add(this.lureGroup);
-
-    this.lureOrb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.14, 14, 10),
-      new THREE.MeshBasicMaterial({
-        color: 0x7affea,
+    // ── 發波吸引用的地面共振環（可以擴散到很遠，吸引小生物） ──────
+    // 一次「發波」會連續打出好幾道，池子留 8 個才有餘裕錯開
+    this.waveRings = [];
+    const waveGeo = new THREE.RingGeometry(0.90, 1.0, 64);
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0x35ffe0 : 0xffb35c,
         transparent: true,
-        opacity: 0.95,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    this.lureOrb.renderOrder = 7;
-    this.lureGroup.add(this.lureOrb);
-
-    this.lureHalo = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: glowTex,
-        color: 0x35ffe0,
-        transparent: true,
-        opacity: 0.65,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        depthTest: false,
-      })
-    );
-    this.lureHalo.scale.setScalar(1.65);
-    this.lureHalo.renderOrder = 7;
-    this.lureGroup.add(this.lureHalo);
-
-    this.lureRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.42, 0.52, 32),
-      new THREE.MeshBasicMaterial({
-        color: 0xffb35c,
-        transparent: true,
-        opacity: 0.55,
+        opacity: 0,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         side: THREE.DoubleSide,
-      })
-    );
-    this.lureRing.rotation.x = -Math.PI / 2;
-    this.lureRing.position.y = 0.02;
-    this.lureGroup.add(this.lureRing);
-
-    const lureLineGeo = new THREE.BufferGeometry();
-    lureLineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
-    this.lureLine = new THREE.Line(
-      lureLineGeo,
-      new THREE.LineBasicMaterial({
-        color: 0x56ffe8,
-        transparent: true,
-        opacity: 0.45,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    this.lureLine.frustumCulled = false;
-    scene.add(this.lureLine);
-    this.lureLine.visible = false;
+      });
+      const mesh = new THREE.Mesh(waveGeo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.visible = false;
+      mesh.renderOrder = 4;
+      scene.add(mesh);
+      this.waveRings.push({ mesh, life: 1, duration: 1, maxScale: 8, delay: 0 });
+    }
+    this.waveCursor = 0;
 
     // ── 體表放電閃爍光點（取代觸手上的電光） ──────────────────────
     this.glints = [];
@@ -465,6 +459,66 @@ export class SlimeCreature {
 
     // （觸手已移除）
 
+    // ── 支高冬眠用的「根腳」：長腳像樹根一樣插進地面，把身體撐高 ──
+    // 每隻腳都是上粗下細的錐形，底部再長出兩根貼地的小根鬚。
+    this.legs = [];
+    const legGeo = new THREE.CylinderGeometry(0.075, 0.016, 1, 5, 1, true);
+    legGeo.translate(0, -0.5, 0);
+    const legMat = new THREE.MeshStandardMaterial({
+      color: 0x0a1315,
+      emissive: 0x0b3f39,
+      emissiveIntensity: 0.5,
+      roughness: 0.3,
+      metalness: 0.45,
+      transparent: true,
+      opacity: 0.96,
+    });
+    const rootGeo = new THREE.CylinderGeometry(0.018, 0.003, 1, 4, 1, true);
+    rootGeo.translate(0, -0.5, 0);
+    const rootMat = new THREE.MeshStandardMaterial({
+      color: 0x091113,
+      emissive: 0x0d5a51,
+      emissiveIntensity: 0.75,
+      roughness: 0.38,
+      metalness: 0.35,
+      transparent: true,
+      opacity: 0.9,
+    });
+
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * TAU + 0.28;
+      const ring = i % 2 === 0 ? 0.52 : 0.7;
+      const spread = 1.55 + (i % 2) * 0.42 + Math.random() * 0.35;
+      const footAng = ang + (i % 2 === 0 ? -0.2 : 0.2) + (Math.random() - 0.5) * 0.16;
+
+      const legMesh = new THREE.Mesh(legGeo, legMat);
+      legMesh.visible = false;
+      legMesh.castShadow = true;
+      legMesh.renderOrder = 3;
+      this.group.add(legMesh);
+
+      const rootlets = [];
+      for (let j = 0; j < 2; j++) {
+        const rAng = footAng + (j === 0 ? -0.58 : 0.58) + (Math.random() - 0.5) * 0.25;
+        const rMesh = new THREE.Mesh(rootGeo, rootMat);
+        rMesh.visible = false;
+        this.group.add(rMesh);
+        rootlets.push({
+          mesh: rMesh,
+          dir: new THREE.Vector3(Math.cos(rAng), -0.18, Math.sin(rAng)).normalize(),
+          len: 0.26 + Math.random() * 0.22,
+        });
+      }
+
+      this.legs.push({
+        mesh: legMesh,
+        hip: new THREE.Vector3(Math.cos(ang) * ring, 0, Math.sin(ang) * ring),
+        foot: new THREE.Vector3(Math.cos(footAng) * spread, 0, Math.sin(footAng) * spread),
+        rootlets,
+      });
+    }
+    this._legDown = new THREE.Vector3(0, -1, 0);
+
     // ── 地上的黏液灘 + 接觸陰影 ────────────────────────────────────
     this.pool = createSlimePool({ radius: 3.6 });
     this.pool.mesh.position.set(this.pos.x, 0.012, this.pos.z);
@@ -492,6 +546,20 @@ export class SlimeCreature {
    * 只有「從待機初次被叫醒」時會做一個極短的蓄力反應，拖曳過程不再重設煞車，保持游動流暢。
    */
   setDestination(x, z, { isDrag = false } = {}) {
+    // 解體狀態下先快速重組，再走到玩家點的位置（不會瞬間把零件收回去）
+    if (this.idleAction.type === 'disassemble') {
+      const a = this.idleAction;
+      if (a.mode !== 'gather') {
+        a.mode = 'gather';
+        a.t = 0;
+        a.gatherFrom = this.scatterOffset;
+        this.sound?.disassemble('gather');
+      }
+      a.after = null;
+      this.pendingMove = { x, z, isDrag };
+      return;
+    }
+
     const b = this.bounds;
     this._abortHunt();
     this._abortIdleAction();
@@ -521,6 +589,7 @@ export class SlimeCreature {
   /** 射線有沒有打到牠的身體？（點牠 = 分裂，而不是叫牠走路） */
   hitTest(raycaster) {
     if (this.split.active) return false;
+    if (this.idleAction.type === 'disassemble') return false;
     return raycaster.intersectObjects([this.body.mesh, this.skirt.mesh], false).length > 0;
   }
 
@@ -543,6 +612,7 @@ export class SlimeCreature {
     this.landSquash = 1.1;
     this.wobble = 1.2;
     this.discharge(1.6);
+    this.sound?.split();
     return true;
   }
 
@@ -559,53 +629,174 @@ export class SlimeCreature {
     this.idleTimer = 0.8;
   }
 
-  /** 主動啟動某種待機特殊行為（可自動輪替，也可按鍵 1/2/3 直接測試） */
+  /** 主動啟動某種待機特殊行為（按鍵 1/2/3 切換；同一個行為再按一次即離場） */
   startIdleAction(type) {
     if (this.split.active) return false;
+    const a = this.idleAction;
+
+    // 按 1：解體 / 重組的狀態切換。散開後不會自己復原，直到再按一次。
+    if (type === 'disassemble') {
+      if (a.type === 'disassemble') {
+        if (a.mode === 'scatter' || a.mode === 'rest') {
+          a.mode = 'gather';
+          a.t = 0;
+          a.gatherFrom = this.scatterOffset;
+          this.sound?.disassemble('gather');
+        }
+        // 手動按 1 一律取消「重組後要接什麼」的排程，避免動作自己接下去
+        a.after = null;
+        this.pendingMove = null;
+        return true;
+      }
+
+      this._abortHunt();
+      this._abortIdleAction();
+
+      this.state = 'idle';
+      this.userTarget = null;
+      this.idleTimer = 1e6;
+      this.vel.multiplyScalar(0.08);
+
+      a.type = 'disassemble';
+      a.mode = 'scatter';
+      a.after = null;
+      a.gatherFrom = 0;
+      a.t = 0;
+      a.duration = 1e6;
+      a.burstDone = false;
+      a.snapDone = false;
+      a.reformDone = false;
+      a.bursting = false;
+      a.burstFired = false;
+      a.burstT = 0;
+      this.beaconPower = 0;
+      this.waveShape = 0;
+      this.sound?.disassemble('windup');
+      return true;
+    }
+
+    // 正在解體時按 2 或 3：先把零件吸回來重組，完成後直接接續該行為
+    if (a.type === 'disassemble') {
+      if (a.mode !== 'gather') {
+        a.mode = 'gather';
+        a.t = 0;
+        a.gatherFrom = this.scatterOffset;
+        this.sound?.disassemble('gather');
+      }
+      a.after = type;
+      this.pendingMove = null;
+      return true;
+    }
+
+    // 按 2／3 是同一個狀態的第二次按下 → 開始離場，不會再自己倒數結束。
+    if (a.type === 'hibernate') {
+      if (type === 'hibernate') {
+        if (a.mode === 'exit') {
+          a.mode = 'enter';
+          a.enterFrom = this.dormantPower;
+          a.wakeDone = false;
+          a.t = 0;
+          this.sound?.hibernate('enter');
+        } else {
+          a.mode = 'exit';
+          a.exitFrom = this.dormantPower;
+          a.wakeDone = false;
+          a.t = 0;
+          this.sound?.hibernate('exit');
+        }
+        return true;
+      }
+      this._abortIdleAction();
+      return this.startIdleAction(type);
+    }
+
+    if (a.type === 'attract') {
+      if (type === 'attract') {
+        if (a.mode === 'exit') {
+          a.mode = 'enter';
+          a.enterFrom = this.beaconPower;
+          a.reformDone = true;
+          a.bursting = false;
+          a.t = 0;
+          a.waveTimer = 0.55;
+          this.sound?.attract('enter');
+        } else {
+          a.mode = 'exit';
+          a.exitFrom = this.beaconPower;
+          a.bursting = false;
+          a.waveShape = 0;
+          a.t = 0;
+          this.sound?.attract('exit');
+        }
+        return true;
+      }
+      this._abortIdleAction();
+      return this.startIdleAction(type);
+    }
+
     this._abortHunt();
     this._abortIdleAction();
 
-    const durations = {
-      disassemble: 4.8,
-      hibernate: 7.0,
-      lure_trap: 7.5,
-    };
-    if (!durations[type]) return false;
+    if (type !== 'hibernate' && type !== 'attract') return false;
 
     this.state = 'idle';
     this.userTarget = null;
-    this.idleTimer = durations[type] + 1.4;
+    this.idleTimer = 1e6;
+    this.vel.multiplyScalar(0.08);
 
-    const a = this.idleAction;
     a.type = type;
+    a.mode = 'enter';
+    a.after = null;
     a.t = 0;
-    a.duration = durations[type];
+    a.duration = 1e6;
+    a.enterFrom = 0;
+    a.exitFrom = 0;
     a.burstDone = false;
     a.snapDone = false;
     a.wakeDone = false;
-    a.lureTimer = 0.25;
+    a.waveTimer = 0;
+    a.reformDone = false;
+    a.bursting = false;
+    a.burstFired = false;
+    a.burstT = 0;
+    this.waveShape = 0;
+    if (type === 'hibernate') {
+      this.sound?.hibernate('enter');
+    } else if (type === 'attract') {
+      // 發波吸引：等開場「縮球→綻放」完成後再開始第一組波
+      a.waveTimer = 0.85;
+      this.sound?.attract('enter');
+    }
     return true;
   }
 
   _abortIdleAction() {
     const a = this.idleAction;
     if (a.type === 'none') return;
+    // 被點擊、分裂或其他行為打斷時，也要讓聲音收尾，不要突然斷掉。
+    if (a.type === 'hibernate' && a.mode !== 'exit') this.sound?.hibernate('exit');
+    if (a.type === 'attract' && a.mode !== 'exit') this.sound?.attract('exit');
     a.type = 'none';
+    a.mode = 'none';
+    a.after = null;
     a.t = 0;
     for (const s of this.shards) s.mesh.visible = false;
-    this.lureGroup.visible = false;
-    this.lureLine.visible = false;
     a.cooldown = Math.max(a.cooldown, 3.5);
   }
 
   /**
    * 待機特殊行為狀態機：
-   *   1. disassemble：解體四散 → 突然聚合成小球 → 恢復黏液
-   *   2. hibernate：支高身體 → 硬化並暗沉休眠 → 甦醒軟化
-   *   3. lure_trap：壓低潛伏＋前端亮出誘餌 → 引誘小個體靠近後突襲捕食
+   *   1. disassemble：解體四散落地 → 維持散落（狀態切換）→ 再按一次才重組
+   *   2. hibernate：長出根腳插地 → 把自己撐高 → 硬化暗沉休眠 → 甦醒收腳
+   *   3. attract：重組身體 → 打出地面共振波 → 吸引周遭小生物靠近
    */
   _updateIdleAction(dt, time, busy) {
     const a = this.idleAction;
+
+    // 發波的肢體動作只在 attract 時驅動；其餘時間平滑收回
+    if (a.type !== 'attract') {
+      this.waveShape *= Math.exp(-dt * 6);
+    }
 
     // 非待機或忙碌中：平滑退回常態數值
     if (busy || this.state !== 'idle') {
@@ -614,6 +805,7 @@ export class SlimeCreature {
       this.dormantPower *= fade;
       this.ballPower *= fade;
       this.scatterPower *= fade;
+      this.beaconPower *= fade;
       this.ambushPower *= fade;
       this.scatterOffset *= fade;
       return;
@@ -624,16 +816,10 @@ export class SlimeCreature {
       this.dormantPower *= fade;
       this.ballPower *= fade;
       this.scatterPower *= fade;
+      this.beaconPower *= fade;
       this.ambushPower *= fade;
       this.scatterOffset *= fade;
-
-      a.cooldown -= dt;
-      if (a.cooldown <= 0 && this.hunt.phase === 'idle') {
-        const order = ['disassemble', 'hibernate', 'lure_trap'];
-        const chosen = order[a.nextIdx % order.length];
-        a.nextIdx++;
-        this.startIdleAction(chosen);
-      }
+      // 三種待機行為都改成按鍵切換，待機時不再自動輪替。
       return;
     }
 
@@ -642,158 +828,272 @@ export class SlimeCreature {
 
     if (a.type === 'disassemble') {
       this.dormantPower *= Math.exp(-dt * 6);
+      this.beaconPower *= Math.exp(-dt * 6);
       this.ambushPower *= Math.exp(-dt * 6);
 
-      if (t < 0.55) {
-        // 階段 1：過熱顫抖蓄壓
-        const p = t / 0.55;
-        this.wobble = Math.max(this.wobble, p * 0.55);
-        this.scatterOffset = 0;
-        this.scatterPower = 0;
-        this.ballPower = 0;
-      } else if (t < 2.35) {
-        // 階段 2：突然解體，零件與黏液碎塊四散懸浮
-        if (!a.burstDone) {
-          a.burstDone = true;
-          this.discharge(1.8);
-          this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.7, this.pos.z), 0x35ffe0, 22);
-          this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.7, this.pos.z), 0xff9540, 14);
-        }
-        const p = Math.min(1, (t - 0.55) / 1.8);
-        const easeOut = 1 - Math.pow(1 - p, 2.4);
-        this.scatterPower = THREE.MathUtils.smoothstep(p, 0, 0.25);
-        this.scatterOffset = easeOut;
-        this.ballPower = 0;
-      } else if (t < 3.35) {
-        // 階段 3：磁流體吸聚，突然聚合成緊實小球
-        const p = Math.min(1, (t - 2.35) / 1.0);
-        const pull = 1 - Math.pow(p, 2.3);
-        this.scatterOffset = pull;
-        this.scatterPower = pull * 0.85;
-        this.ballPower = THREE.MathUtils.smoothstep(p, 0.22, 0.76);
+      if (a.mode === 'scatter') {
+        if (t < 0.5) {
+          // 階段 1：過熱顫抖蓄壓
+          const p = t / 0.5;
+          this.wobble = Math.max(this.wobble, p * 0.55);
+          this.scatterOffset = 0;
+          this.scatterPower = 0;
+          this.ballPower = 0;
+        } else {
+          // 階段 2：炸開，零件往四面八方飛出並掉到地面
+          if (!a.burstDone) {
+            a.burstDone = true;
+            this.sound?.disassemble('burst');
+            this.discharge(1.8);
+            this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.7, this.pos.z), 0x35ffe0, 22);
+            this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.7, this.pos.z), 0xff9540, 14);
+            this.ripples.spawn(this.pos, 0x8ffff0);
+          }
+          const p = Math.min(1, (t - 0.5) / 1.4);
+          this.scatterOffset = 1 - Math.pow(1 - p, 2.2);
+          this.scatterPower = THREE.MathUtils.smoothstep(p, 0, 0.16);
+          this.ballPower = 0;
 
-        if (!a.snapDone && p >= 0.72) {
-          a.snapDone = true;
-          this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.72, this.pos.z), 0xeaffff, 20);
-          this.ripples.spawn(this.pos, 0x8ffff0);
-          this.wobble = 0.85;
+          if (p >= 0.995) {
+            // 落地完成：進入「維持散落」狀態，不會自己重組
+            a.mode = 'rest';
+            a.t = 0;
+            this.scatterOffset = 1;
+            this.scatterPower = 1;
+          }
         }
-      } else {
-        // 階段 4：小球融化回原本水母黏液
-        const p = Math.min(1, (t - 3.35) / 1.45);
-        this.scatterOffset = 0;
-        this.scatterPower = 0;
-        this.ballPower = 1 - THREE.MathUtils.smoothstep(p, 0, 0.72);
-        this.landSquash = Math.max(this.landSquash, Math.sin(p * Math.PI) * 0.45);
+      } else if (a.mode === 'rest') {
+        // 維持解體：主體消失，零件靜靜躺在草地上，直到再按一次
+        this.scatterOffset = 1;
+        this.scatterPower = 1;
+        this.ballPower = 0;
+      } else if (a.mode === 'gather') {
+        // 階段 3：磁流體吸聚，零件從地面飛回、縮成小球後恢復水母
+        const p = Math.min(1, t / 1.05);
+        const e = p * p * (3 - 2 * p);
+        const from = a.gatherFrom ?? 1;
+        this.scatterOffset = from * (1 - e);
+        this.scatterPower = from * (1 - p * 0.9);
+        this.ballPower = THREE.MathUtils.smoothstep(p, 0.52, 0.96) * 0.92;
+
+        if (p >= 1) {
+          const after = a.after;
+          const pending = this.pendingMove;
+          this.pendingMove = null;
+          this._abortIdleAction();
+          a.cooldown = 6.5 + Math.random() * 4.0;
+          this.idleTimer = 1.6;
+          this.landSquash = 1.0;
+          this.wobble = 0.9;
+          this.sound?.disassemble('reform');
+          this.discharge(1.2);
+          this.ripples.spawn(this.pos, 0xeaffff);
+
+          if (pending) {
+            this.setDestination(pending.x, pending.z, { isDrag: pending.isDrag });
+          } else if (after) {
+            this.startIdleAction(after);
+          }
+        }
       }
 
-      // 更新四散黏液碎片位置
-      const showShards = this.scatterOffset > 0.03;
+      // 四散黏液碎片：先拋物線飛出，再落到地面躺好
+      const k = this.scatterOffset;
+      const showShards = k > 0.02;
       for (const s of this.shards) {
         s.mesh.visible = showShards;
         if (!showShards) continue;
-        const d = s.dist * this.scatterOffset;
-        s.mesh.position.set(
-          s.dir.x * d + Math.sin(time * 2.2 + s.phase) * 0.14 * this.scatterOffset,
-          s.dir.y * d + Math.cos(time * 2.6 + s.phase) * 0.12 * this.scatterOffset,
-          s.dir.z * d + Math.sin(time * 1.9 + s.phase) * 0.14 * this.scatterOffset
-        );
-        s.mesh.rotation.x += dt * 2.4;
-        s.mesh.rotation.y += dt * 3.1;
-        s.mesh.scale.setScalar(s.baseScale * Math.min(1, this.scatterOffset * 1.6));
-      }
 
-      if (t >= a.duration) {
-        this._abortIdleAction();
-        a.cooldown = 7.0 + Math.random() * 5.0;
-        this.idleTimer = 1.8;
+        const arc = Math.sin(k * Math.PI) * s.arc;
+        const slide = 0.07 * k * (1 - k);
+        const rest = k > 0.98 ? 0 : 1;
+        s.mesh.position.set(
+          s.land.x * k + Math.sin(time * 1.9 + s.phase) * slide,
+          s.land.y * k + arc + Math.cos(time * 1.5 + s.phase) * 0.006 * rest,
+          s.land.z * k + Math.cos(time * 1.7 + s.phase) * slide
+        );
+        s.mesh.rotation.x = s.spinX * k + Math.sin(time * 0.8 + s.phase) * 0.05 * rest;
+        s.mesh.rotation.y = s.spinY * k;
+        s.mesh.scale.setScalar(s.baseScale * Math.min(1, 0.3 + k * 1.1));
       }
     } else if (a.type === 'hibernate') {
       this.ballPower *= Math.exp(-dt * 6);
       this.scatterPower *= Math.exp(-dt * 6);
       this.scatterOffset *= Math.exp(-dt * 6);
+      this.beaconPower *= Math.exp(-dt * 6);
       this.ambushPower *= Math.exp(-dt * 6);
 
-      if (t < 1.45) {
-        this.dormantPower = THREE.MathUtils.smoothstep(t / 1.45, 0, 1);
-      } else if (t < 5.55) {
+      // 根腳先伸出去插地，再把身體推高；進入 hold 後就維持到再按一次 2。
+      if (a.mode === 'enter') {
+        const p = Math.min(1, t / 1.45);
+        const from = a.enterFrom ?? 0;
+        this.dormantPower = from + (1 - from) * THREE.MathUtils.smoothstep(p, 0, 1);
+        if (p >= 1) {
+          this.dormantPower = 1;
+          a.mode = 'hold';
+          a.t = 0;
+        }
+      } else if (a.mode === 'hold') {
         this.dormantPower = 1;
-      } else {
-        const p = (t - 5.55) / 1.45;
-        this.dormantPower = 1 - THREE.MathUtils.smoothstep(p, 0, 1);
+      } else if (a.mode === 'exit') {
+        const p = Math.min(1, t / 1.45);
+        const from = a.exitFrom ?? 1;
+        this.dormantPower = from * (1 - THREE.MathUtils.smoothstep(p, 0, 1));
         if (!a.wakeDone && p > 0.18) {
           a.wakeDone = true;
           this.ripples.spawn(this.pos, 0x35ffe0);
           this.wobble = 0.5;
         }
+        if (p >= 1) {
+          this.dormantPower = 0;
+          this._abortIdleAction();
+          this.idleTimer = 1.6;
+        }
       }
-
-      if (t >= a.duration) {
-        this._abortIdleAction();
-        a.cooldown = 7.5 + Math.random() * 5.0;
-        this.idleTimer = 1.6;
-      }
-    } else if (a.type === 'lure_trap') {
+    } else if (a.type === 'attract') {
       this.dormantPower *= Math.exp(-dt * 6);
-      this.ballPower *= Math.exp(-dt * 6);
       this.scatterPower *= Math.exp(-dt * 6);
       this.scatterOffset *= Math.exp(-dt * 6);
+      this.ambushPower *= Math.exp(-dt * 6);
 
-      const fadeIn = THREE.MathUtils.smoothstep(t, 0, 0.7);
-      const fadeOut = 1 - THREE.MathUtils.smoothstep(t, a.duration - 0.7, a.duration);
-      this.ambushPower = fadeIn * fadeOut;
+      if (a.mode === 'enter') {
+        // 開場先把身體縮成緊實小球，再「綻放」成共鳴杯狀。
+        if (!a.reformDone) {
+          this.ballPower = (1 - THREE.MathUtils.smoothstep(t, 0.18, 0.95)) * 0.95;
+          if (t > 0.9) {
+            a.reformDone = true;
+            this.ripples.spawn(this.pos, 0x8ffff0);
+            this.sparks?.burst(this._tmpV1.set(this.pos.x, 1.35, this.pos.z), 0x8ffff0, 16);
+          }
+        } else {
+          this.ballPower *= Math.exp(-dt * 5);
+        }
 
-      // 在前方地面上浮起誘人的發光結晶餌
-      const lureDist = 2.35 * this.ambushPower;
-      const lx = this.pos.x + Math.sin(this.yaw) * lureDist;
-      const lz = this.pos.z + Math.cos(this.yaw) * lureDist;
-      const ly = 0.36 + Math.sin(time * 4.8) * 0.10;
-
-      this.lureGroup.visible = this.ambushPower > 0.05;
-      this.lureGroup.position.set(lx, 0, lz);
-      this.lureOrb.position.y = ly;
-      this.lureOrb.scale.setScalar(0.85 + Math.sin(time * 6.0) * 0.18);
-      this.lureHalo.position.y = ly;
-      this.lureHalo.scale.setScalar((1.3 + Math.sin(time * 4.5) * 0.35) * this.ambushPower);
-      this.lureRing.scale.setScalar((0.65 + ((time * 0.85) % 1) * 1.15) * this.ambushPower);
-      this.lureRing.material.opacity = (1 - ((time * 0.85) % 1)) * 0.65 * this.ambushPower;
-
-      // 誘餌連接線
-      this.core.getWorldPosition(this._tmpV1);
-      const lineAttr = this.lureLine.geometry.attributes.position;
-      lineAttr.setXYZ(0, this._tmpV1.x, this._tmpV1.y, this._tmpV1.z);
-      lineAttr.setXYZ(1, lx, ly, lz);
-      lineAttr.needsUpdate = true;
-      this.lureLine.visible = this.lureGroup.visible;
-      this.lureLine.material.opacity = 0.4 * this.ambushPower;
-
-      a.lureTimer -= dt;
-      if (a.lureTimer <= 0 && this.ambushPower > 0.5) {
-        a.lureTimer = 1.05;
-        this.ripples.spawn({ x: lx, z: lz }, 0x35ffe0);
-      }
-
-      // 主動引誘附近路過的小生物，上鉤就突襲捕食！
-      if (this.ambushPower > 0.55 && this.preyHerd) {
-        const caught = this.preyHerd.lureNearby(lx, lz, 12.5, 2.0, dt);
-        if (caught) {
+        const from = a.enterFrom ?? 0;
+        this.beaconPower = from + (1 - from) * THREE.MathUtils.smoothstep(t / 0.7, 0, 1);
+        if (t >= 0.95) {
+          this.ballPower = 0;
+          a.mode = 'hold';
+          a.t = 0;
+        }
+      } else if (a.mode === 'hold') {
+        this.ballPower *= Math.exp(-dt * 5);
+        this.beaconPower = 1;
+      } else if (a.mode === 'exit') {
+        this.ballPower *= Math.exp(-dt * 5);
+        const from = a.exitFrom ?? 1;
+        this.beaconPower = from * (1 - THREE.MathUtils.smoothstep(t / 1.0, 0, 1));
+        if (t >= 1.0) {
+          this.beaconPower = 0;
           this._abortIdleAction();
-          this.preyHerd.claim(caught);
-          this.hunt.prey = caught;
-          this.hunt.phase = 'drag';
-          this.hunt.t = 0.65;
-          this.landSquash = 1.0;
-          this.wobble = 1.1;
-          this.discharge(1.5);
-          return;
+          this.idleTimer = 1.5;
         }
       }
 
-      if (t >= a.duration) {
-        this._abortIdleAction();
-        a.cooldown = 7.0 + Math.random() * 5.0;
-        this.idleTimer = 1.5;
+      // 發波動作只在進入 hold 之後持續；exit 時停止再觸發。
+      if (a.mode === 'hold' || (a.mode === 'enter' && t > 0.85)) {
+        this._updateAttractBurst(dt, a);
       }
+
+      if (this.beaconPower > 0.2 && a.mode !== 'exit') {
+        this.preyHerd?.attractByWave(this.pos.x, this.pos.z, 17.0, 2.9, dt);
+      }
+    }
+  }
+
+  /** 發波吸引的肢體節奏：吸氣收緊 → 綻放釋放 → 回穩（單一連續值，不跳幀）。 */
+  _updateAttractBurst(dt, a) {
+    a.waveTimer -= dt;
+    if (a.waveTimer <= 0 && !a.bursting && this.beaconPower > 0.25) {
+      a.bursting = true;
+      a.burstFired = false;
+      a.burstT = 0;
+    }
+    if (!a.bursting) return;
+
+    a.burstT += dt;
+    const bt = a.burstT;
+    if (bt < 0.45) {
+      // 吸氣：傘帽與裙緣慢慢收緊（0 → 1）。
+      this.waveShape = THREE.MathUtils.smoothstep(bt / 0.45, 0, 1);
+      return;
+    }
+
+    if (!a.burstFired) {
+      // 收緊到最緊的那一刻，把這一組波甩出去。
+      a.burstFired = true;
+      const waves = [
+        { delay: 0.0, scale: 1.0, life: 1.9 },    // 第一道：最大、最慢
+        { delay: 0.18, scale: 0.88, life: 1.45 }, // 第二道：縮小、加速追上
+        { delay: 0.36, scale: 0.76, life: 1.05 }, // 第三道：最小、最快
+      ];
+      for (const w of waves) {
+        this._spawnBeaconWave(w.delay, w.scale, w.life);
+      }
+      this.discharge(1.0);
+      this.wobble = Math.max(this.wobble, 0.22);
+      a.waveTimer = 2.6 + Math.random() * 0.8;
+    }
+
+    // 釋放：0.25 秒內由收緊（1）連續過渡到外張（-0.6）。
+    const p = Math.min(1, (bt - 0.45) / 0.25);
+    if (p < 1) {
+      this.waveShape = 1 - THREE.MathUtils.smoothstep(p, 0, 1) * 1.6;
+      return;
+    }
+
+    // 回穩：0.7 秒內從外張平滑回到中性。
+    const q = Math.min(1, (bt - 0.70) / 0.7);
+    this.waveShape = -0.6 * (1 - THREE.MathUtils.smoothstep(q, 0, 1));
+    if (q >= 1) {
+      a.bursting = false;
+      a.burstFired = false;
+      this.waveShape = 0;
+    }
+  }
+
+  /** 打出一圈從身體擴散出去的地面共振波；delay 錯開時間、lifetime 越短跑越快 */
+  _spawnBeaconWave(delay = 0, scaleMul = 1, lifetime = 1.75) {
+    const item = this.waveRings[this.waveCursor];
+    this.waveCursor = (this.waveCursor + 1) % this.waveRings.length;
+
+    item.mesh.position.set(this.pos.x, 0.045, this.pos.z);
+    item.mesh.material.color.setHex(this.waveCursor % 2 === 0 ? 0x35ffe0 : 0xffb35c);
+    item.mesh.material.opacity = delay > 0 ? 0 : 0.7;
+    item.mesh.scale.setScalar(0.5);
+    item.mesh.visible = delay <= 0;
+    item.delay = delay;
+    item.life = 0;
+    item.duration = lifetime;
+    item.maxScale = 19.0 * scaleMul;
+
+    if (delay <= 0) this.ripples.spawn(this.pos, 0xffb35c);
+  }
+
+  /** 更新地面共振波：延遲上場、向外擴散、逐漸變淡 */
+  _updateBeaconWaves(dt) {
+    for (const item of this.waveRings) {
+      if (!item.mesh.visible && item.delay <= 0) continue;
+
+      // 同一組波會錯開時間登場，輪到它才亮起來
+      if (item.delay > 0) {
+        item.delay -= dt;
+        if (item.delay > 0) continue;
+        item.delay = 0;
+        item.life = 0;
+        item.mesh.visible = true;
+        item.mesh.material.opacity = 0.7;
+        this.ripples.spawn(this.pos, 0xffb35c);
+      }
+
+      item.life += dt / item.duration;
+      if (item.life >= 1) {
+        item.mesh.visible = false;
+        continue;
+      }
+      const t = item.life;
+      item.mesh.scale.setScalar(0.5 + t * item.maxScale);
+      item.mesh.material.opacity = Math.pow(1 - t, 1.35) * 0.62;
     }
   }
 
@@ -833,6 +1133,7 @@ export class SlimeCreature {
         h.cooldown <= 0 &&
         this.preyHerd &&
         this.state === 'idle' &&
+        this.idleAction.type === 'none' &&
         !this.userTarget &&
         !this.split.active &&
         this.noticeTimer <= 0
@@ -1098,6 +1399,17 @@ export class SlimeCreature {
     const hunting = this.hunt.phase !== 'idle';
     const busy = hunting || this.split.active;
     this._updateIdleAction(dt, time, busy);
+    this._updateBeaconWaves(dt);
+
+    if (this.hunt.phase !== this._soundHuntPhase) {
+      this._soundHuntPhase = this.hunt.phase;
+      this.sound?.hunt(this.hunt.phase);
+    }
+    // 冬眠與誘捕的進場／離場音效已在 startIdleAction / _abortIdleAction 觸發，
+    // 這裡只同步狀態，避免同一段聲音重複播放。
+    this._soundIdleType = this.idleAction.type;
+    if (this.idleAction.burstFired && !this._soundWaveFired) this.sound?.pulse();
+    this._soundWaveFired = this.idleAction.burstFired;
 
     if (this.noticeTimer > 0) this.noticeTimer -= dt;
 
@@ -1171,6 +1483,7 @@ export class SlimeCreature {
     // ── 2. 位移與邊界 ──────────────────────────────────────────────
     this.pos.x += this.vel.x * dt;
     this.pos.z += this.vel.z * dt;
+    this.sound?.move(dt, this.vel.length());
     this.pos.x = THREE.MathUtils.clamp(this.pos.x, b.x[0], b.x[1]);
     this.pos.z = THREE.MathUtils.clamp(this.pos.z, b.z[0], b.z[1]);
 
@@ -1220,12 +1533,45 @@ export class SlimeCreature {
     const pulseLift = Math.max(0, this.pulseValue) * 0.08 + this.thrustPower * 0.16 * speedNorm;
     this.bob = (pulseLift + Math.sin(time * 1.5) * 0.025) * (1 - this.dormantPower * 0.88);
     this.bodyHolder.position.y =
-      0.68 + this.dormantPower * 0.46 + this.ballPower * 0.26 - this.ambushPower * 0.16;
+      0.68 + this.dormantPower * 2.45 + this.ballPower * 0.26 - this.ambushPower * 0.16;
 
     this.landSquash = Math.max(0, this.landSquash - dt * 2.6);
-    const squash = this.landSquash * 0.11;
+    // 發波時只剩「傘帽收縮／綻放」的形變，身體不上下浮動（避免像抽搐）
+    const squash = this.landSquash * 0.11 - this.waveShape * 0.05;
 
     this.group.position.set(this.pos.x, this.bob, this.pos.z);
+
+    // ── 根腳：把身體撐高時，六隻腳從底部伸出去插進地面 ─────────────
+    const legPower = this.dormantPower;
+    const hipY = this.bodyHolder.position.y - 0.46;
+    for (const leg of this.legs) {
+      const visible = legPower > 0.02;
+      leg.mesh.visible = visible;
+      if (!visible) continue;
+
+      const spread = 0.32 + legPower * 0.68;
+      this._tmpV1.set(leg.hip.x, hipY, leg.hip.z);
+      this._tmpV2.set(leg.foot.x * spread, 0.015, leg.foot.z * spread);
+      this._tmpV3.subVectors(this._tmpV2, this._tmpV1);
+      const len = this._tmpV3.length();
+      if (len > 0.001) {
+        this._tmpV3.multiplyScalar(1 / len);
+        leg.mesh.position.copy(this._tmpV1);
+        leg.mesh.quaternion.setFromUnitVectors(this._legDown, this._tmpV3);
+        const thick = 1 + legPower * 0.3;
+        leg.mesh.scale.set(thick, len, thick);
+      }
+
+      const rootShow = legPower > 0.5;
+      for (const r of leg.rootlets) {
+        r.mesh.visible = rootShow;
+        if (!rootShow) continue;
+        r.mesh.position.set(leg.foot.x * spread, 0.035, leg.foot.z * spread);
+        r.mesh.quaternion.setFromUnitVectors(this._legDown, r.dir);
+        const rr = (legPower - 0.5) / 0.5;
+        r.mesh.scale.set(1, r.len * rr, 1);
+      }
+    }
 
     // 推進噴射時傘帽往前傾、滑行時優雅回仰，轉彎時側傾（冬眠時站直不動）
     const postureKeep = 1 - this.dormantPower * 0.95;
@@ -1263,28 +1609,45 @@ export class SlimeCreature {
     );
 
     this.skirt.mesh.rotation.y = wrapAngle(this.yaw - this.bodyYaw);
+    // waveShape > 0 收緊（裙緣往內、變高），< 0 綻放（裙緣往外、變扁）
+    const skirtWaveXZ = 1 - this.waveShape * 0.10;
+    const skirtWaveY = 1 + this.waveShape * 0.07;
     this.skirt.mesh.scale.set(
-      (1 + this.landSquash * 0.14 + splitWave * 0.20) * grow * ambushWide,
-      1 * grow * ambushFlat,
-      (1 + this.landSquash * 0.14 + stretch * 0.55 + splitWave * 0.16) * grow * ambushWide
+      (1 + this.landSquash * 0.14 + splitWave * 0.20) * grow * ambushWide * skirtWaveXZ,
+      1 * grow * ambushFlat * skirtWaveY,
+      (1 + this.landSquash * 0.14 + stretch * 0.55 + splitWave * 0.16) * grow * ambushWide * skirtWaveXZ
     );
     this.skirt.mesh.position.z = -this.trailOffset * 1.35;
 
     // ── 5. 著色器 / 機械 / 腺體動畫 ───────────────────────────────
     this.body.uniforms.uTime.value = time;
     this.body.uniforms.uWalk.value = speedNorm;
-    this.body.uniforms.uPulse.value = this.pulseValue;
+    this.body.uniforms.uPulse.value = THREE.MathUtils.clamp(
+      this.pulseValue + this.waveShape * 0.5,
+      -1,
+      1
+    );
     this.body.uniforms.uDrag.value = this.dragLag;
     this.body.uniforms.uDormant.value = this.dormantPower;
     this.body.uniforms.uBall.value = this.ballPower;
     this.body.uniforms.uScatter.value = this.scatterPower;
+    this.body.uniforms.uBeacon.value = this.beaconPower;
 
     this.skirt.uniforms.uTime.value = time;
     this.skirt.uniforms.uWalk.value = speedNorm;
-    this.skirt.uniforms.uPulse.value = this.pulseValue;
+    this.skirt.uniforms.uPulse.value = THREE.MathUtils.clamp(
+      this.pulseValue + this.waveShape * 0.5,
+      -1,
+      1
+    );
     this.skirt.uniforms.uDrag.value = this.dragLag;
     this.skirt.uniforms.uDormant.value = this.dormantPower;
-    this.skirt.uniforms.uHide.value = Math.max(this.ballPower, this.scatterPower, this.ambushPower * 0.65);
+    this.skirt.uniforms.uHide.value = Math.max(
+      this.ballPower,
+      this.scatterPower,
+      this.beaconPower * 0.9,
+      this.ambushPower * 0.65
+    );
 
     this.pool.uniforms.uTime.value = time;
     this.pool.uniforms.uLift.value = THREE.MathUtils.clamp(
@@ -1296,22 +1659,32 @@ export class SlimeCreature {
     // 齒輪隨水母每次收縮噴射同步加速咬合；冬眠時停轉、解體時飛散翻滾
     const preSpinBoost =
       this.idleAction.type === 'disassemble' && this.idleAction.t < 0.55 ? 4.2 : 0;
-    const gearSpeed = (1.0 + this.thrustPower * 1.45 + preSpinBoost) * (1 - this.dormantPower * 0.96);
-    this.gearRig.rotation.y += dt * (0.08 + this.thrustPower * 0.35 + this.ballPower * 3.0) * (1 - this.dormantPower * 0.96);
+    const gearSpeed =
+      (1.0 + this.thrustPower * 1.45 + preSpinBoost) *
+      (1 - this.dormantPower * 0.96) *
+      (1 - this.scatterPower * 0.98);
+    this.gearRig.rotation.y +=
+      dt * (0.08 + this.thrustPower * 0.35 + this.ballPower * 3.0) *
+      (1 - this.dormantPower * 0.96) *
+      (1 - this.scatterPower * 0.98);
     this.gearRig.rotation.x = -0.10 + Math.sin(time * 0.24) * 0.1 * postureKeep + this.thrustPower * 0.12;
 
-    const scatterOut = this.scatterOffset * 1.95;
     for (let i = 0; i < this.gears.length; i++) {
       const gear = this.gears[i];
       const d = this.gearDrift[i];
+      const k = this.scatterOffset;
+      const inBody = 1 - k;
       const pullIn = 1 - this.ballPower * 0.65;
+      const arc = Math.sin(k * Math.PI) * (0.35 + d.scatterDist * 0.22);
       gear.mesh.position.set(
-        (d.base.x + Math.sin(time * d.speed + d.phase) * d.ampX) * pullIn + d.scatterDir.x * d.scatterDist * this.scatterOffset,
-        (d.base.y + Math.sin(time * d.speed * 1.37 + d.phase * 1.7) * d.ampY) * pullIn + d.scatterDir.y * d.scatterDist * this.scatterOffset,
-        (d.base.z + Math.cos(time * d.speed * 0.81 + d.phase * 2.1) * d.ampZ) * pullIn + d.scatterDir.z * d.scatterDist * this.scatterOffset
+        (d.base.x + Math.sin(time * d.speed + d.phase) * d.ampX) * pullIn * inBody + d.land.x * k,
+        (d.base.y + Math.sin(time * d.speed * 1.37 + d.phase * 1.7) * d.ampY) * pullIn * inBody + d.land.y * k + arc,
+        (d.base.z + Math.cos(time * d.speed * 0.81 + d.phase * 2.1) * d.ampZ) * pullIn * inBody + d.land.z * k
       );
-      gear.mesh.rotation.x = Math.sin(time * d.tumbleX + d.phase) * (1.1 + this.scatterOffset * 1.8);
-      gear.mesh.rotation.y = Math.cos(time * d.tumbleY + d.phase * 1.4) * (1.3 + this.scatterOffset * 1.8);
+      gear.mesh.rotation.x =
+        Math.sin(time * d.tumbleX + d.phase) * 1.1 * inBody + d.landSpinX * k;
+      gear.mesh.rotation.y =
+        Math.cos(time * d.tumbleY + d.phase * 1.4) * 1.3 * inBody + d.landSpinY * k;
       gear.update(dt, gearSpeed);
     }
 
@@ -1321,10 +1694,12 @@ export class SlimeCreature {
     for (let i = 0; i < this.glands.length; i++) {
       const g = this.glands[i];
       const pulse = breathe + Math.sin(time * 3.1 + i * 2.0) * 0.1;
+      const k = this.scatterOffset;
+      const arc = Math.sin(k * Math.PI) * (0.4 + g.base * 0.2);
       g.orb.position.set(
-        g.basePos.x * (1 - this.ballPower * 0.5) + g.scatterDir.x * scatterOut,
-        g.basePos.y * (1 - this.ballPower * 0.5) + g.scatterDir.y * scatterOut,
-        g.basePos.z * (1 - this.ballPower * 0.5) + g.scatterDir.z * scatterOut
+        g.basePos.x * (1 - this.ballPower * 0.5) * (1 - k) + g.land.x * k,
+        g.basePos.y * (1 - this.ballPower * 0.5) * (1 - k) + g.land.y * k + arc,
+        g.basePos.z * (1 - this.ballPower * 0.5) * (1 - k) + g.land.z * k
       );
       g.halo.position.copy(g.orb.position);
       g.light.position.copy(g.orb.position);
@@ -1337,10 +1712,12 @@ export class SlimeCreature {
 
     const sleepHeartbeat =
       this.dormantPower > 0.5 ? 0.12 + Math.pow(Math.max(0, Math.sin(time * 1.5)), 8) * 0.45 : 1;
+    const coreK = this.scatterOffset;
+    const coreArc = Math.sin(coreK * Math.PI) * 0.5;
     this.core.position.set(
-      this.coreBasePos.x + Math.sin(time * 2.0) * scatterOut * 0.25,
-      this.coreBasePos.y + scatterOut * 0.85,
-      this.coreBasePos.z + Math.cos(time * 2.0) * scatterOut * 0.25
+      this.coreBasePos.x * (1 - this.ballPower * 0.5) * (1 - coreK) + this.coreLand.x * coreK,
+      this.coreBasePos.y * (1 - this.ballPower * 0.5) * (1 - coreK) + this.coreLand.y * coreK + coreArc,
+      this.coreBasePos.z * (1 - this.ballPower * 0.5) * (1 - coreK) + this.coreLand.z * coreK
     );
     this.core.scale.setScalar((1 + Math.sin(time * 2.6) * 0.16 + this.thrustPower * 0.18) * (1 - this.dormantPower * 0.4));
     this.core.material.opacity = 0.9 * glowFactor * sleepHeartbeat;

@@ -1,0 +1,190 @@
+/** 以 Web Audio API 合成生物聲與草原環境底音，不載入外部音檔。 */
+export class CreatureSound {
+  constructor() {
+    this.context = null;
+    this.enabled = false;
+    this.walkTimer = 0;
+    this.ambientTimer = 4.5;
+    this.ambientSources = [];
+    this.ambientGain = null;
+    this.master = null;
+    this.compressor = null;
+  }
+
+  async toggle() {
+    if (!this.context) {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContext) return false;
+      this.context = new AudioContext();
+      this.master = this.context.createGain();
+      this.master.gain.value = 0;
+      this.compressor = this.context.createDynamicsCompressor();
+      this.compressor.threshold.value = -18;
+      this.compressor.knee.value = 16;
+      this.compressor.ratio.value = 3;
+      this.compressor.attack.value = 0.012;
+      this.compressor.release.value = 0.22;
+      this.master.connect(this.compressor).connect(this.context.destination);
+    }
+    if (this.enabled) {
+      this.enabled = false;
+      const now = this.context.currentTime;
+      this.master.gain.cancelScheduledValues(now);
+      this.master.gain.setTargetAtTime(0, now, 0.16);
+      this._stopAmbience(now + 0.8);
+      return false;
+    }
+    await this.context.resume();
+    this.enabled = true;
+    const now = this.context.currentTime;
+    this.master.gain.cancelScheduledValues(now);
+    this.master.gain.setTargetAtTime(0.82, now, 0.22);
+    this._startAmbience();
+    return true;
+  }
+
+  _tone({ frequency = 180, endFrequency = frequency, duration = 0.5, volume = 0.04, type = 'sine', delay = 0, filter = 1100, destination = this.master }) {
+    if (!this.enabled || !this.context || !destination) return;
+    const ctx = this.context;
+    const start = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const lowpass = ctx.createBiquadFilter();
+    osc.type = type;
+    osc.frequency.setValueAtTime(frequency, start);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFrequency), start + duration);
+    lowpass.type = 'lowpass';
+    lowpass.frequency.setValueAtTime(filter, start);
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.linearRampToValueAtTime(volume, start + Math.min(0.12, duration * 0.22));
+    gain.gain.setValueAtTime(volume, start + duration * 0.55);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    osc.connect(lowpass).connect(gain).connect(destination);
+    osc.start(start);
+    osc.stop(start + duration + 0.03);
+  }
+
+  _noise(duration = 0.2, volume = 0.012, delay = 0) {
+    if (!this.enabled || !this.context) return;
+    const ctx = this.context;
+    const length = Math.floor(ctx.sampleRate * duration);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
+    const source = ctx.createBufferSource();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+    const start = ctx.currentTime + delay;
+    source.buffer = buffer;
+    filter.type = 'lowpass';
+    filter.frequency.value = 1000;
+    gain.gain.setValueAtTime(volume, start);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+    source.connect(filter).connect(gain).connect(this.master);
+    source.start(start);
+  }
+
+  _startAmbience() {
+    if (!this.context || this.ambientSources.length) return;
+    const ctx = this.context;
+    const length = ctx.sampleRate * 6;
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      // 雜訊在循環接縫淡出，避免每六秒出現喀聲。
+      const edge = Math.min(1, i / 1200, (length - 1 - i) / 1200);
+      data[i] = (Math.random() * 2 - 1) * Math.max(0, edge);
+    }
+    const wind = ctx.createBufferSource();
+    const low = ctx.createBiquadFilter();
+    const air = ctx.createBiquadFilter();
+    const windGain = ctx.createGain();
+    this.ambientGain = ctx.createGain();
+    this.ambientGain.gain.value = 0;
+    this.ambientGain.connect(this.master);
+    wind.buffer = buffer;
+    wind.loop = true;
+    low.type = 'lowpass';
+    low.frequency.value = 260;
+    air.type = 'bandpass';
+    air.frequency.value = 680;
+    air.Q.value = 0.55;
+    windGain.gain.value = 0.22;
+    wind.connect(low).connect(windGain).connect(this.ambientGain);
+    wind.connect(air).connect(this.ambientGain);
+    const now = ctx.currentTime;
+    this.ambientGain.gain.setTargetAtTime(0.19, now, 1.4);
+    wind.start(now);
+    this.ambientSources.push(wind);
+  }
+
+  _stopAmbience(atTime) {
+    if (!this.context) return;
+    for (const source of this.ambientSources) {
+      try { source.stop(atTime); } catch { /* 已停止 */ }
+    }
+    this.ambientSources = [];
+    if (this.ambientGain) {
+      this.ambientGain.gain.cancelScheduledValues(this.context.currentTime);
+      this.ambientGain.gain.setTargetAtTime(0, this.context.currentTime, 0.12);
+      this.ambientGain = null;
+    }
+  }
+
+  update(dt) {
+    if (!this.enabled) return;
+    this.ambientTimer -= dt;
+    if (this.ambientTimer > 0) return;
+    this.ambientTimer = 7 + Math.random() * 8;
+    // 偶爾從遠處飄來兩三聲鳥鳴，保留草原的生命感與安靜空隙。
+    const start = 1500 + Math.random() * 700;
+    const notes = 2 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < notes; i++) {
+      const pitch = start * (1 + (Math.random() - 0.35) * 0.2);
+      this._tone({ frequency: pitch, endFrequency: pitch * (0.72 + Math.random() * 0.18), duration: 0.22 + Math.random() * 0.18, volume: 0.012, type: 'sine', delay: i * 0.17, filter: 2600 });
+    }
+  }
+
+  move(dt, speed) {
+    if (!this.enabled || speed < 0.25) return;
+    this.walkTimer -= dt;
+    if (this.walkTimer > 0) return;
+    this.walkTimer = 0.46 + Math.random() * 0.16;
+    // 厚實的軟著地低音 + 兩層金屬諧波，電流細節只留在尾端。
+    this._tone({ frequency: 78, endFrequency: 54, duration: 0.28, volume: 0.075, type: 'triangle', filter: 240 });
+    this._tone({ frequency: 112, endFrequency: 82, duration: 0.23, volume: 0.038, type: 'sine', delay: 0.015, filter: 330 });
+    this._tone({ frequency: 340 + Math.random() * 100, endFrequency: 215, duration: 0.18, volume: 0.011, type: 'triangle', delay: 0.045, filter: 900 });
+    if (Math.random() < 0.45) this._noise(0.13, 0.006, 0.035);
+  }
+
+  hunt(phase) {
+    if (phase === 'attract') {
+      this._tone({ frequency: 240, endFrequency: 390, duration: 1.65, volume: 0.052, type: 'sine', filter: 1500 });
+      this._tone({ frequency: 360, endFrequency: 540, duration: 1.8, volume: 0.031, type: 'sine', delay: 0.12, filter: 1900 });
+      this._tone({ frequency: 720, endFrequency: 640, duration: 1.35, volume: 0.009, type: 'sine', delay: 0.22, filter: 2300 });
+    } else if (phase === 'drag') {
+      this._tone({ frequency: 112, endFrequency: 68, duration: 1.35, volume: 0.085, type: 'triangle', filter: 360 });
+      this._tone({ frequency: 154, endFrequency: 104, duration: 1.2, volume: 0.052, type: 'sine', filter: 520 });
+      this._tone({ frequency: 480, endFrequency: 310, duration: 1.1, volume: 0.017, type: 'triangle', filter: 1000 });
+    } else if (phase === 'compress') {
+      this._tone({ frequency: 92, endFrequency: 42, duration: 0.62, volume: 0.11, type: 'triangle', filter: 270 });
+      this._tone({ frequency: 185, endFrequency: 92, duration: 0.52, volume: 0.044, type: 'sine', delay: 0.04, filter: 400 });
+      this._noise(0.42, 0.018, 0.04);
+    } else if (phase === 'absorb') {
+      this._tone({ frequency: 145, endFrequency: 220, duration: 0.9, volume: 0.066, type: 'triangle', filter: 420 });
+      this._tone({ frequency: 290, endFrequency: 435, duration: 1.0, volume: 0.034, type: 'sine', delay: 0.08, filter: 900 });
+    }
+  }
+
+  hibernate(power) {
+    this._tone({ frequency: power > 0.5 ? 82 : 138, endFrequency: 38, duration: 1.25, volume: 0.082, type: 'triangle', filter: 220 });
+    this._tone({ frequency: 164, endFrequency: 76, duration: 1.0, volume: 0.035, type: 'sine', delay: 0.04, filter: 340 });
+    this._noise(0.72, 0.012, 0.05);
+  }
+
+  pulse() {
+    this._tone({ frequency: 330, endFrequency: 455, duration: 0.82, volume: 0.042, type: 'sine', filter: 1450 });
+    this._tone({ frequency: 495, endFrequency: 660, duration: 1.0, volume: 0.024, type: 'sine', delay: 0.07, filter: 1800 });
+    this._tone({ frequency: 165, endFrequency: 220, duration: 0.56, volume: 0.028, type: 'triangle', filter: 400 });
+  }
+}

@@ -717,4 +717,149 @@
 ### 5. 下一步規劃
 - 依使用者節奏接續實作 `m2-species3D/TODO.md` 第 4 項（原生 Web Audio API 程式合成生物音效）。
 
+---
 
+## 2026-12-10 — 三種待機行為調整：解體狀態切換、根腳支高、發波吸引
+
+### 1. 這次要解決的問題
+使用者針對 `m2-species3D` 的三個待機行為提出具體回饋：
+1. **解體重組要像「狀態切換」**：按一次解體後，如果不再按，就要一直保持解體狀態；再按一次才重組。不能像原本那樣 4.8 秒後自己重組。
+2. **解體零件要真的四散落地**：原本齒輪、腺體、核心與黏液碎片只是往外「懸浮」，這次要像爆開後掉到草地上躺好。
+3. **冬眠「支高」不夠高**：原本只是把身體往上抬 `dormantPower * 0.46`，看起來不夠；要像長出長腳／樹根插進地面，把整個身體撐高。
+4. **原本的「誘餌陷阱」改成吸引行為**：不要再用誘餌捕食，而是先重組型態、打出波動，把附近小生物吸引過來。
+
+### 2. 設計決策
+- **解體改成手動狀態機**：`idleAction.type = 'disassemble'` 搭配 `mode`：
+  - `scatter`：蓄壓後炸開，零件往外飛。
+  - `rest`：維持散落，不會自己重組。
+  - `gather`：磁流體吸回零件，完成後才恢復。
+  - 按鍵 `1` 在 `scatter`／`rest` 與 `gather` 之間切換。`disassemble` 不再放進待機自動輪替，避免牠自己卡在散落狀態。
+- **自動輪替只留 `hibernate` 與 `attract`**：兩者在待機時輪流出現；解體留給使用者手動按 `1`。
+- **零件落地用「目標點 + 拋物線」**：每個 shard／gear／gland／core 都有自己的 `land` 位置。`scatterOffset` 從 0 到 1 代表「從身體飛到落地點」，過程中加一段 `sin(kπ) * arc` 的拋物線高度；`k = 1` 時高度歸零，零件就停在地面。
+- **冬眠「高」改由根腳貢獻**：新增 6 支圓錐狀長腳（每支底部再有 2 根小根鬚）。`dormantPower` 上升時，腳從身體下方伸長、腳尖插地，`bodyHolder.position.y` 從 `0.68` 提高到約 `3.13`。同時把 `slime.js` 原本 `uDormant * 0.65` 的高度拉伸降到 `0.22`，避免身體被拉成細長條；現在是「腳把身體撐高」，不是「身體自己抽高」。
+- **吸引行為沿用既有 `uBeacon` 與 `attractByWave()`**：`slime.js` 早就有一個沒接上的 `uBeacon` uniform（共振花冠波紋），`life.js` 也有 `attractByWave()`。這次把它們接進 `creature.js`，並在 `life.js` 補一個真正的 `attracted` 狀態，讓小生物能離開原本的正弦 wander 軌道、被波動帶往主角身邊。
+- **中斷規則**：解體狀態下點地面，會先 `gather` 重組，再走過去；按 `2`／`3` 也會先重組再接續該行為。這樣不會出現「零件還散在地上，身體卻開始移動」的突兀感。
+
+### 3. 程式實作內容
+
+#### `js/creature.js`
+- 待機狀態機新增欄位：`mode`、`after`、`waveTimer`、`reformDone`、`pendingMove`，以及 `beaconPower`。
+- `startIdleAction(type)` 重構：
+  - `type === 'disassemble'`：第一次進入 `scatter`；已在解體時再按一次 → `gather`。
+  - 解體中按 `2`／`3`：進入 `gather`，並把 `after` 記成該行為，重組完成後自動接續。
+  - `hibernate`／`attract` 使用固定 duration；啟動時把速度乘上 `0.08`，避免牠一邊滑行一邊做待機動作。
+- `_updateIdleAction()` 重寫三大分支：
+  - `disassemble`：0.5 秒蓄壓 → 1.4 秒炸開落地 → `rest`；`gather` 用 1.05 秒把 `scatterOffset` 從 1 拉回 0，中段用 `ballPower` 縮成小球。若在零件還沒飛完就再按一次，會記住當下進度 `gatherFrom` 再從那裡吸回，不會瞬間跳回滿散開狀態。
+  - `hibernate`：1.45 秒伸腳撐高 → 維持 4.1 秒 → 1.45 秒收腳下降。
+  - `attract`：先縮球再綻放，`beaconPower` 淡入／淡出；`a.waveTimer` 每 2.6–3.4 秒觸發「一組」波，一組 3 道 `_spawnBeaconWave(delay, scaleMul, lifetime)`（0.18 秒錯開、尺寸遞減、`lifetime` 遞減 → 後面的波更快），越後面的波會追上並超前前一道；`beaconPower > 0.2` 時每幀呼叫 `preyHerd.attractByWave()`。
+  - 發波肢體動作：`a.bursting`／`a.burstT` 控制一整段連續的「吸氣 → 釋放 → 回穩」，用單一連續值 `waveShape`（+1 = 收緊、−0.6 = 外張）驅動，不再一幀內從壓縮跳到張開。節奏：吸氣 0.45 秒（`waveShape` 0→1，傘帽與裙緣收緊、`uPulse` 往收縮方向拉）→ 收到最緊時打出 3 道波＋放電（`discharge`）並在 0.25 秒內由 +1 過渡到 −0.6（傘帽外張、裙緣展開）→ 0.7 秒平滑回穩。`waveShape` 接到 `uPulse`、身體與裙緣縮放、`bodyHolder.position.y`（僅極小幅度），身體本身不上下彈跳。第一組波延到開場綻放完成後（`waveTimer = 0.85`）才開始。
+- 新增 `waveRings`（8 個地面環，支援延遲登場）與 `_spawnBeaconWave(delay, scaleMul, lifetime)`／`_updateBeaconWaves()`；一次發波會連續打出 3 道錯開時間的波，後面的波 `lifetime` 更短所以速度更快，最外圈擴散到約 19 公尺。
+- 零件落地：
+  - shards 建立 `land`、`arc`、`spinX/Y`；更新時用 `k = scatterOffset` 做拋物線與旋轉。
+  - gears 建立 `land`、`landSpinX/Y`；`gearSpeed` 在解體時幾乎停轉。
+  - glands、core 也改成從 `basePos` 飛到 `land`，不再只是往上飄。
+- 新增根腳：
+  - 6 支 `CylinderGeometry` 錐形腳 + 每支 2 根小根鬚，全部掛在 `this.group`。
+  - 每幀依 `dormantPower` 計算 `hip` 到 `foot` 的長度，用 `quaternion.setFromUnitVectors()` 讓腳對準地面；`bodyHolder.position.y = 0.68 + dormantPower * 2.45 ...`。
+- 其他修正：
+  - `_updateHunt()` 新增 `this.idleAction.type === 'none'` 條件，避免狩獵打斷解體／吸引。
+  - `setDestination()` 在解體時只記錄 `pendingMove`，等重組完成才真的走。
+  - `hitTest()` 在解體時回傳 `false`（零件散落時不要誤觸分裂）。
+  - `skirt.uniforms.uHide` 加入 `beaconPower * 0.9`，發波型態時收起曳尾薄紗，讓共鳴杯狀更清楚。
+
+#### `js/slime.js`
+- 冬眠高度拉伸係數 `uDormant * 0.65` → `uDormant * 0.22`；高度交給根腳，身體保持緊實。
+- `uBeacon` 的共振波紋、喇叭口外張、青橘色波環等效果原本就有，這次由 `creature.js` 正式驅動。
+
+#### `js/life.js`
+- `_createMini()` 新增 `attractTimer`、`attractReturn`、`attractX/Z`、`orbitDist`。
+- `attractByWave()` 改成：
+  - 跳過 `claimed` 的個體。
+  - 接受 `migrate`／`offspring`／`wander`／`attracted`。
+  - 第一次被波碰到時記住原本狀態（`attractReturn`），切到 `attracted`。
+  - 距離大於 orbit 半徑時往主角靠近；進入 orbit 後沿切線繞圈。
+  - 每幀重設 `attractTimer = 0.55`，讓波持續時牠們不會提前離開。
+- `update()` 新增 `attracted` 分支：一邊跳一邊面向發波者；波停止 0.55 秒後回到 `wander`（以目前位置為新基地）或 `migrate`。
+
+#### `main.js`
+- 按鍵 `1`：`disassemble`（解體／重組切換）。
+- 按鍵 `2`：`hibernate`。
+- 按鍵 `3`：`attract`（原本是 `lure_trap`）。
+- 加上 `event.repeat` 防護，長按不會連續觸發。
+
+### 4. 驗證方式與結果
+- **語法檢查**：用 Node.js `--experimental-default-type=module --check` 檢查 `creature.js`、`slime.js`、`life.js`、`main.js`，全部通過。
+- **瀏覽器實測**：用本機靜態伺服器 + headless Chrome（SwiftShader）開啟頁面，透過 CDP 直接呼叫 `creature.update()`／`life.update()` 以固定 1/60 秒步進，排除 headless 畫面很慢造成的時間誤差。量到的關鍵狀態：
+  - 解體：`mode = rest`、`shards = 10`、`scatterOffset = 1`、`scatterPower = 1`、`bodyU.scatter = 1`、`bodyHolderY = 0.68`。維持 2.4 秒以上沒有自己重組。
+  - 再按 `1`：`mode = gather` → `idle = none`、`shards = 0`、`scatterOffset = 0`。
+  - 冬眠：`dormant = 1`、`legs = 6`、`roots = 12`、`bodyHolderY = 3.13`；醒來時 `dormant` 下降到 0.58、`bodyHolderY = 2.09`，最後回到 `0.68`、`legs = 0`。
+  - 吸引：`beacon = 1`、`waves = 2`（同時存在的波環數）、附近小生物狀態由 `wander` 變成 `attracted`，距離被拉到 orbit 半徑約 2.9 後開始繞圈；波結束後 `idle = none`，小生物回到 `wander`／`migrate`。
+  - 解體中點地面：`mode = gather` → 完成後 `state = walk`，位置往目標移動。
+  - 解體中按 `2`：`gather` → `after` 生效 → `hibernate`，`dormant = 1`、`legs = 6`、`roots = 12`。
+  - **發波肢體動作（第一版被退回）**：第一版做成「壓低 0.22 秒 → 一幀內彈高、傘帽翻面」，使用者回饋「有動作但看起來很怪」。逐幀量到身體高度在幾個 frame 內從 `0.53` 跳到 `0.90`、`uPulse` 從 `+0.54` 直接翻到 `−0.55`，看起來像抽動。
+  - **發波肢體動作（第二版修正後）**：改成單一連續值 `waveShape` 的「吸氣 → 綻放 → 回穩」，並拿掉身體上下位移。逐幀量到：`bodyHolderY` 全程固定在 `0.68`（不再浮動）；`waveShape` 約 0.45 秒由 `0` 平滑升到 `1`（`uPulse` 上升到 `+0.59`、裙緣收到 `0.90`、身體略窄高）→ 收到最緊時打出 3 道波 → 0.25 秒內過渡到 `−0.6`（`uPulse` 降到 `−0.34`、裙緣張到 `1.06`、身體略寬扁）→ 0.7 秒平滑回到 `0`。全程沒有一幀內的跳變。
+  - 各階段截圖：`C:\Temp\opencode-shots\gesture-0-idle.png`（縮球）、`gesture-1-bloom.png`（綻放）、`gesture-2-inhale.png`（收緊到最緊）、`gesture-3-release.png`（釋放、三道波剛出）、`gesture-4-spread.png`（波擴散）、`gesture-5-settle.png`（回穩）。
+- **測試期間另外修掉的問題**：
+  - 原本待機動作啟動時，生物還會因舊速度滑行；已在 `startIdleAction()` 把速度乘上 `0.08`，讓解體與冬眠發生在定點。
+  - 原本只有按 `3` 會從解體接吸引；已改成按 `2`／`3` 都會先重組再接續，並用 `after` 欄位統一處理。
+  - `life.js` 的 `attracted` 若沒有每幀重設 timer，波一停就會立刻離開；已用 `attractTimer = 0.55` 做緩衝。
+
+### 5. 目前狀態與下一步
+- 三種待機行為的狀態機與數值都已在瀏覽器裡跑過；`TODO.md` 第 3 項與 `README.md` 操作說明已同步更新。
+- 發波動作在修正「太像抽搐」後，改成以傘帽收緊／綻放為主、身體定點不彈跳的版本；數值已驗證連續無跳變，但「好不好看」仍需使用者用實際瀏覽器按 `3` 看一輪再微調（`js/creature.js` 的 `attract` 分支與 `waveShape` 相關縮放）。
+- 建議使用者再用實際瀏覽器看一次「解體落地」「根腳撐高」「發波吸引」的視覺節奏（headless 測試只驗證狀態與數值，沒有辦法判斷畫面好不好看）。
+- 下一步仍是 `TODO.md` 第 4 項：原生 Web Audio API 生物音效。
+- 本次沒有代寫任何反思內容。
+
+
+## 2026-12-10 — M2 3D 生物聲音設計
+
+- **使用者需求**：希望替生物設計聲音，整體世界聽起來安靜、祥和、有萬物復甦的草原感；捕獵／誘捕時帶神祕空靈感；冬眠要聽得出「收緊」；一般移動聲可混入不突兀的機械齒輪與電力竄動質感。也希望先研究適合的工具。
+- **研究與工具選擇**：查閱 [MDN Web Audio API best practices](https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API/Best_practices)、[MDN Using the Web Audio API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API/Using_Web_Audio_API) 與 [Tone.js](https://tonejs.github.io/)。本次採用瀏覽器原生 Web Audio API，以 oscillator、低通濾波、gain 包絡與短噪音即時合成，不加依賴也不引入外部音檔；Tone.js 能提供更完整的音樂合成工具，但目前需求是幾種短音效，原生 API 更精簡。MDN 說明瀏覽器音訊通常須在使用者操作後啟動，因此介面預設靜音並由使用者按鈕開啟。
+- **程式產出**：新增 `m2-species3D/js/sound.js`，集中管理音訊與合成方法；`main.js` 建立聲音控制器並接上右下角開關；`index.html` 新增「聲音：關」按鈕；`creature.js` 在移動、狩獵狀態轉換、冬眠進出及共振波釋放時觸發對應聲音。
+- **聲音方向**：移動使用很短、低音量的三角波低頻作為柔軟落步，再加弱而高的正弦泛音與偶發濾過噪音，暗示齒輪與電流；誘捕用緩慢上升的正弦音形成空靈吸引，牽引及擠壓階段轉為低頻下沉，吸收時音高緩升；冬眠進入／甦醒用低頻下沉與短柔噪音表現身體收緊；共振波用薄而柔的雙音泛音。所有聲音用短淡入淡出且音量刻意壓低，避免破壞環境安靜感。
+- **文件更新**：同步更新 `m2-species3D/README.md` 的音效說明、操作方式與 AI 揭露欄。
+- **驗證提醒**：本次未實際在瀏覽器播放聆聽；聲音音量、音色與觸發時機仍需創作者親自開啟音效、按 `2`／`3` 並觀察捕獵，確認是否符合想像後再微調。程式與事實也應由創作者實際跑過、查證後才算確認。
+
+### 2026-12-10 追加：環境音與音色加厚
+
+- **使用者回饋**：希望背景加入環境聲，考慮網路素材或 BGM；原本音量太小、聲音單薄，希望更大、更厚、更豐富，並研究可直接創作聲音的工具。
+- **研究來源與選擇**：查到 Pixabay 有「[Daytime Wind with Birds and Forest Grass](https://pixabay.com/sound-effects/nature-daytime-wind-with-birds-and-forest-grass-451152/)」等可在 Pixabay Content License 下使用的素材；Freesound 有草地環境錄音，但授權因每個作品而異，其中 [Jandre160108 的草地風聲](https://freesound.org/people/Jandre160108/sounds/365873/) 要署名且不可商用，而 [radwoc 的草地鳥聲](https://freesound.org/people/radwoc/sounds/256782/) 是 CC0。創作工具方面，Stable Audio 可用文字生成環境音與短音效；Audacity 是免費開源的錄音／剪輯工具，適合做淡入淡出、裁切與混音。本輪沒有下載或採用第三方音檔，避免專案新增網路載入依賴；以即時合成先完成草原氛圍。正式交件若換成錄音素材，需在 README 記錄作者、來源與該檔授權。
+- **實作調整**：`sound.js` 加入循環微風底音與每隔數秒偶發的遠鳥短鳴；音效總線加入 compressor，整體增益由極低值提高；移動改為兩層低頻厚音加弱金屬泛音與尾端摩擦；誘捕使用多層上升泛音，牽引／壓縮改成兩至三層低頻，吸收及冬眠也加厚低頻與噪音層。環境音與生物音共用「聲音：開／關」，預設靜音。
+- **使用工具**：Web 搜尋查證素材授權與工具；程式編輯採原生 Web Audio API。未使用音訊生成工具產出檔案。
+- **待聆聽調整**：瀏覽器中實際播放後，仍需依使用者主觀感受調整環境聲比例、遠鳥頻率、整體音量與壓縮程度；本次未做實機聆聽測試。
+
+
+### 2026-12-10 追加：音效全面重寫與 `1`／`2`／`3` 改為狀態切換
+
+- **使用者回饋**：原本用 Codex 做的音效「效果不好」，希望聲音不要太單調，要更有層次、更空靈；需要捕獵、冬眠、誘捕（吸引獵物）、機械齒輪與電力元素，以及一點像《侏羅紀世界》的尖叫與摩擦詭譎感。另外 `1`／`2`／`3` 三個行為都要改成「按一次進入、再按一次離開」的持續狀態，不要自動倒數或自動輪替。最後也詢問若想自己找音效，該準備什麼格式的檔案。
+- **備份**：修改前先複製 `js/sound.js.bak-20261210` 與 `js/creature.js.bak-20261210`，避免沒有版本控制時無法回復。
+- **音效架構（`js/sound.js` 重寫）**：仍以 Web Audio API 即時合成、不依賴外部音檔，但把聲音拆成四層：
+  1. **環境層**：循環柔風（低頻＋中頻空氣）、低頻遺跡共鳴 drone、乾燥空氣高頻細絲、偶發遠方詭異叫聲。
+  2. **生物層**：膠質步伐、體內齒輪棘輪、電流細響；冬眠時加入緩慢心跳與金屬瓣膜聲。
+  3. **行為層**：捕獵各階段（attract／drag／compress／shock／absorb／recover）、冬眠 enter／exit、誘捕 enter／exit、解體 windup／burst／gather／reform、分裂。
+  4. **空間層**：程式生成的 impulse response 做 convolution 殘響，讓聲音有「空曠廢墟草原」的距離感；總線加軟飽和與 compressor。
+- **音色技術**：新增 `_formant()` 用鋸齒波＋共振峰濾波器＋破音＋顫音做出「喉嚨」般的叫聲（詭譎、侏羅紀感的主要來源）；`_metal()` 用非整數倍泛音做齒輪與零件碰撞；`_ratchet()` 做不規則棘輪；`_zap()` 做電弧碎點與下滑尖音；`_choir()` 用微走音和聲＋高八度 shimmer 做空靈層；`_heartbeat()` 做冬眠低頻心跳。
+- **行為狀態機（`js/creature.js`）**：
+  - `hibernate` 改為 `enter` → `hold` → `exit`；按 `2` 進入，再按 `2` 才離開，`hold` 時 `dormantPower = 1`。
+  - `attract` 改為 `enter` → `hold` → `exit`；按 `3` 進入，再按 `3` 才離開，`hold` 時持續打波。
+  - 移除 `_updateIdleAction` 中 `order = ['hibernate', 'attract']` 的待機自動輪替；現在三種行為完全由使用者切換。
+  - 按下其他行為時會先讓目前行為離場（播放 exit 音效）再進場；解體中按 `2`／`3` 會先吸回零件，完成後接續該行為。
+  - `_abortIdleAction()` 在被點擊、分裂、狩獵打斷時也會補上 exit 音效，避免聲音突然斷掉。
+  - 解體爆開、重組成形、分裂都補上對應音效。
+- **UI**：`index.html` 底部新增 `1`／`2`／`3` 三顆狀態按鈕；`main.js` 讓按鈕與鍵盤共用 `startIdleAction()`，並每幀同步 `.active` 與 `aria-pressed`，讓使用者看得出目前狀態。
+- **文件**：更新 `m2-species3D/README.md` 的操作、音效說明、AI 揭露欄，並新增「想自己換音效？建議格式」一節（WAV／AIFF 16/24-bit 44.1/48kHz、OGG、MP3；單發音效單聲道、環境 loop 立體聲；峰值約 -3 dBFS；資料夾與檔名建議；CC0 優先、CC BY 需標註）。順便清掉 README 末尾誤留的 `EOF` / `echo done` 兩行。
+- **驗證方式與限制**：這次環境沒有 Node.js、Deno、Bun、Chromium 或 ffmpeg，無法實際執行 JS 或在瀏覽器播放。已用自寫的 Python 掃描器檢查 `sound.js`、`creature.js`、`hunt.js`、`main.js` 的括號／字串／註解是否平衡，四檔皆通過；但**音色、音量、觸發時機與實際聽感仍須由使用者用瀏覽器開啟聲音、按 `1`／`2`／`3`、實際捕獵後確認**。若某層太大或太尖，優先調整 `sound.js` 內該方法的 `volume`、`wet`、`filter` 與 `_buildGraph()` 的 master／reverbReturn 增益。
+- **下一步建議**：先實際試聽，再決定是否把環境 drone 與遠方叫聲的頻率再降低、或把電擊與金屬層再收一點；若仍不满意，可改用外部 CC0 素材替換單一行為音效，但保留目前 API 即可。
+- 本次沒有代寫任何反思內容。
+
+### 2026-12-10 追加：移除常駐環境音
+
+- **使用者回饋**：實際開啟聲音後覺得環境音效「好難聽、好吵」，明確表示不要那個環境音。
+- **處理方式**：
+  - 從 `js/sound.js` 移除整組環境層：循環風聲、低頻遺跡 drone、乾燥空氣細絲、偶發遠方詭異叫聲與草原遠鳥。
+  - 同步移除待機時的隨機「體內齒輪／電流細響」計時器，讓沒有動作時完全安靜。
+  - 保留移動、捕獵、冬眠進出與心跳、誘捕發波、解體、分裂等「有動作才響」的音效，以及 convolution 殘響。
+  - 移除 `toggle()` 中啟動／停止環境音的呼叫，以及 `ambientSources`、`ambientGain`、`ambientTimer`、`voiceTimer`、`_startAmbience()`、`_stopAmbience()`、`_distantVoice()` 等程式。
+- **文件同步**：更新 `README.md` 與 `TODO.md` 的聲音說明，改成「沒有常駐環境底噪，安靜時就是安靜」。
+- **驗證**：再次用 Python 掃描器檢查 `sound.js`／`creature.js`／`main.js` 語法括號皆通過；實際聽感仍須使用者開瀏覽器確認。

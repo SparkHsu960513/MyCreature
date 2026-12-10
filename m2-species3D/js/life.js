@@ -231,6 +231,11 @@ export class BackgroundLife {
       zapTimer: this.rand() * 1.5,
       zapLife: 1,
       compress: 0,
+      attractTimer: 0,
+      attractReturn: null,
+      attractX: x,
+      attractZ: z,
+      orbitDist: 3,
     };
 
     this.all.push(item);
@@ -295,12 +300,17 @@ export class BackgroundLife {
     return item;
   }
 
-  /** 發波吸引：把周遭的小個體吸引過來，在主角周圍環繞聚集（不捕食） */
+  /**
+   * 發波吸引：把周遭的小個體吸引過來，在主角周圍環繞聚集（不捕食）。
+   * 原本的「wander」個體位置是由 baseX/baseZ 的正弦軌道硬算的，
+   * 這裡會暫時切換成 attracted 狀態，才能真正被波動帶往主角身邊。
+   */
   attractByWave(x, z, maxDist = 16.0, orbitDist = 3.0, dt = 0.016) {
     for (const item of this.all) {
       if (item.claimed) continue;
-      if (item.state !== 'migrate' && item.state !== 'offspring' && item.state !== 'wander') continue;
-      if (item.state === 'offspring' && item.stateTime < 2.0) continue;
+      const st = item.state;
+      if (st !== 'migrate' && st !== 'offspring' && st !== 'wander' && st !== 'attracted') continue;
+      if (st === 'offspring' && item.stateTime < 2.0) continue;
 
       const p = item.holder.position;
       const dx = x - p.x;
@@ -308,9 +318,19 @@ export class BackgroundLife {
       const d = Math.hypot(dx, dz);
       if (d > maxDist || d < 0.001) continue;
 
+      if (st !== 'attracted') {
+        item.attractReturn = st;
+        item.state = 'attracted';
+        item.stateTime = 0;
+      }
+      item.attractTimer = 0.55;
+      item.attractX = x;
+      item.attractZ = z;
+      item.orbitDist = orbitDist;
+
       if (d > orbitDist) {
         // 被波動吸引，快步向發波者靠近
-        const pull = (1.35 + (1 - d / maxDist) * 1.1) * dt;
+        const pull = (1.8 + (1 - d / maxDist) * 1.5) * dt;
         p.x += (dx / d) * pull;
         p.z += (dz / d) * pull;
         item.dir = dx >= 0 ? 1 : -1;
@@ -318,13 +338,11 @@ export class BackgroundLife {
         // 抵達聚集圈後，沿切線緩慢繞圈並保持在周圍聆聽波動
         const tx = -dz / d;
         const tz = dx / d;
-        const orbitSpd = 0.85 * dt;
+        const orbitSpd = 1.15 * dt;
         p.x += tx * orbitSpd;
         p.z += tz * orbitSpd;
         item.dir = tx >= 0 ? 1 : -1;
       }
-      // 聚集期間暫緩離開邊界消失
-      item.stateTime = Math.min(item.stateTime, 2.5);
     }
   }
 
@@ -456,7 +474,38 @@ export class BackgroundLife {
         m.zap.material.opacity = Math.sin(Math.min(1, m.zapLife) * Math.PI) * 0.95;
       };
 
-      if (m.state === 'wander') {
+      if (m.state === 'attracted') {
+        // 被主角的共振波吸住：一邊跳一邊往發波者靠近，離開後回到原本行為
+        m.attractTimer -= dt;
+        const t = time * 4.6 + m.phase;
+        const hop = Math.abs(Math.sin(t));
+        const dx = m.attractX - p.x;
+        const dz = m.attractZ - p.z;
+        const face = Math.abs(dx) + Math.abs(dz) > 0.01 ? Math.atan2(dx, dz) : m.holder.rotation.y;
+        animateParts(
+          1.34 - hop * 0.08,
+          0.54 + hop * 0.26,
+          1.14,
+          size * 0.42 + hop * size * 0.12,
+          THREE.MathUtils.lerp(m.holder.rotation.y, face, 0.18),
+          0.34 + hop * 0.2
+        );
+
+        if (m.attractTimer <= 0) {
+          if (m.attractReturn === 'wander') {
+            m.state = 'wander';
+            m.baseX = p.x;
+            m.baseZ = p.z;
+            m.rangeX = range(this.rand, 1.0, 2.6);
+            m.stateTime = 0;
+          } else {
+            m.state = 'migrate';
+            m.dir = p.x < 0 ? -1 : 1;
+            m.speed = range(this.rand, 1.0, 1.8);
+            m.stateTime = 0;
+          }
+        }
+      } else if (m.state === 'wander') {
         const t = time * m.speed + m.phase;
         p.x = m.baseX + Math.sin(t) * m.rangeX;
         p.z = m.baseZ + Math.cos(t * 0.7) * 1.1;

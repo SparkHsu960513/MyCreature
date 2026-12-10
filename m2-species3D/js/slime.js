@@ -116,8 +116,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         np.x *= bellNarrow * flare * beaconFlare;
         np.z *= bellNarrow * flare * beaconFlare;
 
-        // 高度塑形：冬眠時向上支高拉伸；發波型態時中間略凹、邊緣揚起成共振喇叭口
-        float heightScale = 1.0 + uDormant * 0.65 + uBeacon * 0.35;
+        // 高度塑形：冬眠時身體保持緊實（高度靠根腳撐高）；發波型態時中間略凹、邊緣揚起成共振喇叭口
+        float heightScale = 1.0 + uDormant * 0.22 + uBeacon * 0.35;
         float topDome = h > 0.0 ? h * (0.78 + uPulse * 0.14) * heightScale : h * (0.48 + uDormant * 0.35);
         np.y = max(topDome, -0.45 - uDormant * 0.25);
         np.y += smoothstep(-0.3, 0.9, h) * uPulse * 0.10 * (1.0 - uDormant);

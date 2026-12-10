@@ -10,6 +10,7 @@ import { BackgroundLife } from './js/life.js';
 import { SunShafts, Dust, Haze } from './js/atmosphere.js';
 import { Storm } from './js/storm.js';
 import { ImpactFlash } from './js/impact.js';
+import { CreatureSound } from './js/sound.js';
 
 /**
  * m2-species3D 入口。
@@ -19,6 +20,7 @@ import { ImpactFlash } from './js/impact.js';
 
 const canvas = document.getElementById('scene');
 const fade = document.getElementById('fade');
+const soundToggle = document.getElementById('sound-toggle');
 
 const renderer = new THREE.WebGLRenderer({
   canvas,
@@ -193,6 +195,38 @@ const creature = new SlimeCreature({
   // 左右各 3 倍、往深處 2 倍：世界夠大，鏡頭會跟著牠移動
   bounds: { x: [-19.5, 19.5], z: [-20.0, 3.4] },
 });
+const creatureSound = new CreatureSound();
+creature.sound = creatureSound;
+soundToggle?.addEventListener('click', async () => {
+  const enabled = await creatureSound.toggle();
+  soundToggle.textContent = enabled ? '聲音：開' : '聲音：關';
+  soundToggle.setAttribute('aria-pressed', String(enabled));
+});
+
+// 底部按鈕與鍵盤 1／2／3 共用同一套狀態切換
+const actionButtons = Array.from(document.querySelectorAll('#keys button'));
+for (const button of actionButtons) {
+  button.addEventListener('click', () => {
+    creature.startIdleAction(button.dataset.action);
+    button.blur();
+  });
+}
+
+function syncActionButtons() {
+  const a = creature.idleAction;
+  for (const button of actionButtons) {
+    const type = button.dataset.action;
+    let active = a.type === type;
+    if (type === 'disassemble') {
+      // 只有真正散落時才算「開」，重組中不亮
+      active = active && (a.mode === 'scatter' || a.mode === 'rest');
+    } else {
+      active = active && a.mode !== 'exit';
+    }
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  }
+}
 
 // 出生時先朝鏡頭看一眼，再開始漫遊
 creature.yaw = 0;
@@ -282,11 +316,12 @@ canvas.addEventListener('pointerup', releasePointer);
 canvas.addEventListener('pointercancel', releasePointer);
 window.addEventListener('blur', () => releasePointer());
 
-// 快捷鍵 1 / 2 / 3：可直接預覽待機三種特殊動作（也會在待機時自動輪替）
+// 快捷鍵 1 / 2 / 3：按一次進入該狀態，再按一次離開（狀態切換，不會自動輪替）
 window.addEventListener('keydown', (event) => {
+  if (event.repeat) return;
   if (event.key === '1') creature.startIdleAction('disassemble');
   else if (event.key === '2') creature.startIdleAction('hibernate');
-  else if (event.key === '3') creature.startIdleAction('lure_trap');
+  else if (event.key === '3') creature.startIdleAction('attract');
 });
 
 canvas.addEventListener(
@@ -348,6 +383,8 @@ function animate() {
 
   if (!frozen) {
     creature.update(dt, time);
+    creatureSound.update(dt);
+    syncActionButtons();
     ripples.update(dt);
     sparks.update(dt);
     trail.update(dt);

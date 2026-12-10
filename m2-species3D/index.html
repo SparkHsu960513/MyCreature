@@ -104,6 +104,22 @@
         pointer-events: none;
       }
 
+      #sound-toggle {
+        position: fixed;
+        right: 18px;
+        bottom: 16px;
+        z-index: 3;
+        border: 1px solid rgba(48, 75, 73, 0.22);
+        border-radius: 999px;
+        padding: 8px 12px;
+        color: rgba(37, 57, 57, 0.78);
+        background: rgba(245, 249, 241, 0.54);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        backdrop-filter: blur(8px);
+      }
+
       #label .dot {
         width: 5px;
         height: 5px;
@@ -115,6 +131,69 @@
 
       #label .thin {
         color: rgba(16, 108, 100, 0.55);
+      }
+
+      #keys {
+        position: fixed;
+        left: 50%;
+        bottom: 16px;
+        transform: translateX(-50%);
+        z-index: 3;
+        display: flex;
+        gap: 4px;
+        padding: 4px;
+        border-radius: 999px;
+        border: 1px solid rgba(48, 75, 73, 0.16);
+        background: rgba(245, 249, 241, 0.46);
+        backdrop-filter: blur(8px);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        color: rgba(37, 57, 57, 0.72);
+        user-select: none;
+      }
+
+      #keys button {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        border: 0;
+        border-radius: 999px;
+        padding: 5px 10px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+        transition: background 0.18s ease, color 0.18s ease;
+      }
+
+      #keys button kbd {
+        font: inherit;
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 5px;
+        border: 1px solid rgba(48, 75, 73, 0.16);
+        background: rgba(48, 75, 73, 0.1);
+      }
+
+      #keys button:hover {
+        background: rgba(48, 75, 73, 0.08);
+      }
+
+      #keys button.active {
+        color: #0b6b62;
+        background: rgba(53, 255, 224, 0.2);
+      }
+
+      #keys button.active kbd {
+        background: rgba(53, 255, 224, 0.38);
+        border-color: rgba(11, 107, 98, 0.22);
+      }
+
+      @media (max-width: 560px) {
+        #keys {
+          bottom: 54px;
+          font-size: 10px;
+        }
       }
 
       @keyframes pulse {
@@ -169,6 +248,13 @@
       <span>M2 // 機械共生黏液體</span>
       <span class="thin">3D SPECIMEN</span>
     </div>
+    <button id="sound-toggle" type="button" aria-pressed="false">聲音：關</button>
+
+    <nav id="keys" aria-label="行為切換">
+      <button type="button" data-action="disassemble" aria-pressed="false"><kbd>1</kbd>解體</button>
+      <button type="button" data-action="hibernate" aria-pressed="false"><kbd>2</kbd>冬眠</button>
+      <button type="button" data-action="attract" aria-pressed="false"><kbd>3</kbd>誘捕</button>
+    </nav>
 
     <div id="fade"></div>
 
