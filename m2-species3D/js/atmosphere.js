@@ -12,7 +12,7 @@ import { makeRandom, range } from './random.js';
  * 這些光束只是視覺效果，不參與照明；真正的陽光在 main.js 的 keyLight。
  */
 export class SunShafts {
-  constructor({ count = 9, color = 0xffe0b0, sunPosition } = {}) {
+  constructor({ count = 9, color = 0xffe0b0, sunPosition, targets = null } = {}) {
     this.group = new THREE.Group();
     this.sunPosition = (sunPosition ?? new THREE.Vector3(-48, 42, -52)).clone();
 
@@ -20,11 +20,12 @@ export class SunShafts {
     const up = new THREE.Vector3(0, 1, 0);
 
     this.beams = [];
-    for (let i = 0; i < count; i++) {
+    const beamCount = targets ? targets.length : count;
+    for (let i = 0; i < beamCount; i++) {
       const uniforms = {
         uTime: { value: 0 },
         uSeed: { value: rand() * 20 },
-        uOpacity: { value: range(rand, 0.14, 0.28) },
+        uOpacity: { value: targets ? (targets[i].opacity ?? 0.24) : range(rand, 0.10, 0.21) },
         uColor: { value: new THREE.Color(color) },
       };
 
@@ -91,22 +92,22 @@ export class SunShafts {
 
             float alpha = uOpacity * facing * ends * streak * (0.72 + grit * 0.45);
             // 光束中心再補一條比較亮的核心，讓光有「穿透」的感覺
-            alpha += uOpacity * pow(facing, 5.0) * ends * 0.3;
+            alpha += uOpacity * pow(facing, 5.0) * ends * 0.42;
             gl_FragColor = vec4(uColor, alpha);
           }
         `,
       });
 
-      // 以太陽為起點，射向場景裡某個目標點：自然形成扇形
-      const target = new THREE.Vector3(
-        range(rand, -26, 28),
-        range(rand, -1, 3),
-        range(rand, -44, 6)
-      );
+      // 以太陽為起點，射向場景裡某個目標點：自然形成扇形。
+      // 有給 targets 時用指定的落點（確保光束落在鏡頭看得到的場地），否則隨機。
+      const t = targets?.[i];
+      const target = t
+        ? new THREE.Vector3(t.x ?? t[0], t.y ?? t[1], t.z ?? t[2])
+        : new THREE.Vector3(range(rand, -26, 28), range(rand, -1, 3), range(rand, -44, 6));
       const dir = target.sub(this.sunPosition).normalize();
 
-      const length = range(rand, 70, 115);
-      const radius = range(rand, 4.5, 11.0);
+      const length = range(rand, 88, 134);
+      const radius = t?.radius ?? range(rand, 2.2, 5.2);
       const mesh = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 12, 1, true), material);
       mesh.scale.set(radius, length, radius);
       mesh.position.y = -length / 2;
@@ -139,16 +140,16 @@ export class SunShafts {
       })
     );
     this.sunCore.position.copy(this.sunPosition);
-    this.sunCore.scale.setScalar(18);
+    this.sunCore.scale.setScalar(13);
     this.sunCore.renderOrder = 1;
     this.group.add(this.sunCore);
 
     // 外圈：把太陽糊開一大片暖霧
     this.sunGlow = new THREE.Sprite(
       new THREE.SpriteMaterial({
-        color: 0xffe7b0,
+        color: 0xffe2a6,
         transparent: true,
-        opacity: 0.88,
+        opacity: 0.56,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true,
@@ -156,11 +157,13 @@ export class SunShafts {
       })
     );
     this.sunGlow.position.copy(this.sunPosition);
-    this.sunGlow.scale.setScalar(96);
+    this.sunGlow.scale.setScalar(82);
     this.sunGlow.renderOrder = 1;
     this.group.add(this.sunGlow);
 
-    this._sunGlowBase = 0.88;
+    this._sunGlowBase = 0.56;
+    this.opacityScale = 1;
+    this.sunVis = 1;
   }
 
   setTexture(texture) {
@@ -175,9 +178,11 @@ export class SunShafts {
       beam.uniforms.uTime.value = time;
       // 非常緩慢的明暗呼吸，像灰塵濃度在變
       const breathe = 0.86 + 0.14 * Math.sin(time * 0.23 + beam.phase);
-      beam.uniforms.uOpacity.value = beam.baseOpacity * breathe;
+      beam.uniforms.uOpacity.value = beam.baseOpacity * breathe * this.opacityScale;
     }
-    this.sunGlow.material.opacity = this._sunGlowBase * (0.92 + 0.08 * Math.sin(time * 0.31));
+    const sunPulse = 0.92 + 0.08 * Math.sin(time * 0.31);
+    this.sunCore.material.opacity = this.sunVis;
+    this.sunGlow.material.opacity = this._sunGlowBase * this.sunVis * sunPulse;
   }
 }
 
@@ -214,11 +219,11 @@ export class Dust {
 
     const material = new THREE.PointsMaterial({
       map: texture ?? null,
-      color: 0xfff6e6,
-      size: 0.14,
+      color: 0xffe6b2,
+      size: 0.19,
       sizeAttenuation: true,
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.86,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       fog: true,
@@ -228,17 +233,21 @@ export class Dust {
     this.points.frustumCulled = false;
     this.count = count;
     this.positions = positions;
+    this.driftMul = 1;
+    this.driftY = 0;
   }
 
   update(dt, time) {
     const p = this.positions;
     const posAttr = this.points.geometry.attributes.position;
+    const mul = this.driftMul;
+    const rise = this.driftY;
 
     for (let i = 0; i < this.count; i++) {
       const i3 = i * 3;
-      p[i3 + 0] += this.speeds[i] * dt;
-      p[i3 + 1] += Math.sin(time * 0.5 + this.phases[i]) * 0.03 * dt;
-      p[i3 + 2] += this.speeds[i] * 0.25 * dt;
+      p[i3 + 0] += this.speeds[i] * dt * mul;
+      p[i3 + 1] += (Math.sin(time * 0.5 + this.phases[i]) * 0.03 + this.speeds[i] * rise) * dt;
+      p[i3 + 2] += this.speeds[i] * 0.25 * dt * mul;
 
       if (p[i3 + 0] > 38) p[i3 + 0] = -42;
       if (p[i3 + 2] > 7) p[i3 + 2] = -52;
@@ -257,7 +266,7 @@ export class Dust {
  * 前景 / 中景 / 遠景三層，讓陽光在穿過不同深度時有被空氣稀釋的感覺。
  */
 export class Haze {
-  constructor({ texture, count = 7 } = {}) {
+  constructor({ texture, count = 5 } = {}) {
     this.group = new THREE.Group();
     const rand = makeRandom(91823);
     this.items = [];
@@ -265,9 +274,9 @@ export class Haze {
     for (let i = 0; i < count; i++) {
       const material = new THREE.SpriteMaterial({
         map: texture ?? null,
-        color: 0xfff0d0,
+        color: 0xffd7b0,
         transparent: true,
-        opacity: range(rand, 0.045, 0.085),
+        opacity: range(rand, 0.026, 0.050),
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         depthTest: true,
@@ -289,12 +298,15 @@ export class Haze {
         speed: range(rand, 0.05, 0.14),
       });
     }
+    this.opacityScale = 1;
+    this.tint = new THREE.Color(0xffd7b0);
   }
 
   update(time) {
     for (const item of this.items) {
       const breathe = 0.78 + 0.22 * Math.sin(time * item.speed + item.phase);
-      item.sprite.material.opacity = item.base * breathe;
+      item.sprite.material.opacity = item.base * breathe * this.opacityScale;
+      item.sprite.material.color.copy(this.tint);
     }
   }
 }

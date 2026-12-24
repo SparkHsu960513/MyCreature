@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Three.js 3D 黏液融球 (Metaballs) 範例</title>
+  <style>
+    body { margin: 0; overflow: hidden; background-color: #0b0c10; }
+    canvas { display: block; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com",
+        "three/addons/": "https://unpkg.com"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
+
+    // 1. 場景、相機與渲染器
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0c10);
+
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 0, 4);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // 2. 打光 (製造黏液表面的濕潤高光)
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+    scene.add(ambientLight);
+
+    const dirLight1 = new THREE.DirectionalLight(0x00ffcc, 2.5);
+    dirLight1.position.set(3, 5, 4);
+    scene.add(dirLight1);
+
+    const dirLight2 = new THREE.DirectionalLight(0xff007f, 1.5);
+    dirLight2.position.set(-4, -3, -2);
+    scene.add(dirLight2);
+
+    // 3. 黏液材質設定 (高光澤、低粗糙度 = 濕潤黏液感)
+    const slimeMaterial = new THREE.MeshPhysicalMaterial({
+      color: 0x10b981,       // 史萊姆綠 (可改色)
+      roughness: 0.12,       // 表面光滑度 (越低越像濕潤液體)
+      metalness: 0.1,
+      clearcoat: 1.0,        // 外層清漆高光
+      clearcoatRoughness: 0.1,
+      transmission: 0.35,    // 微半透明果凍感
+      thickness: 1.5
+    });
+
+    // 4. 建立 MarchingCubes 黏液容器 (解析度 45，數值越高越平滑但越吃效能)
+    const resolution = 45;
+    const effect = new MarchingCubes(resolution, slimeMaterial, true, true, 100000);
+    effect.position.set(0, 0, 0);
+    effect.scale.set(1.5, 1.5, 1.5);
+    effect.isolation = 80; // 融合閾值
+    scene.add(effect);
+
+    // 5. 更新黏液球體位置與融合狀態
+    const numBlobs = 10; // 黏液球數量
+    function updateCubes(time) {
+      effect.reset();
+
+      const strength = 1.2 / ((Math.sqrt(numBlobs) - 1) / 4 + 1);
+      const subtract = 12;
+
+      for (let i = 0; i < numBlobs; i++) {
+        // 用三角函數計算每顆黏液的有機運動軌跡
+        const ballx = Math.sin(i + 1.26 * time * (1.03 + 0.5 * Math.cos(0.21 * i))) * 0.27 + 0.5;
+        const bally = Math.abs(Math.cos(i + 1.12 * time * Math.cos(1.22 + 0.1424 * i))) * 0.5 + 0.25;
+        const ballz = Math.cos(i + 1.32 * time * 0.1 * Math.sin(0.92 + 0.53 * i)) * 0.27 + 0.5;
+
+        effect.addBall(ballx, bally, ballz, strength, subtract);
+      }
+
+      effect.update();
+    }
+
+    // 6. 視窗自適應與動畫迴圈
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const elapsedTime = clock.getElapsedTime() * 0.8;
+      updateCubes(elapsedTime);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>

@@ -1,9 +1,21 @@
 import * as THREE from '../vendor/three.module.js';
 import { makeRandom, range } from './random.js';
 import { Gear } from './gear.js';
+import {
+  createSlimeBody,
+  createSlimePool,
+  createSlimeSkirt,
+} from './slime.js';
+
+const BODY_RADIUS = 1.18;
+
+const markShared = (geometry) => {
+  geometry.userData.shared = true;
+  return geometry;
+};
 
 /**
- * 廢墟裡的「其他個體」。
+ * 廢墟裡的「其他個體」—— 和主角同一物種，只是構造比較簡單。
  *
  * 有三種小史萊姆：
  *   1. wanderers —— 遠景固定徘徊的背景生物，只是讓廢墟看起來還活著。
@@ -12,8 +24,9 @@ import { Gear } from './gear.js';
  *   3. offspring —— 主生物分裂時產生的新個體，先在附近亂晃，
  *                    過一陣子再自己離開。
  *
- * 每隻小史萊姆由多個部件組成（膠體外殼、內核、底部裙擺、光暈），
- * 讓牠們看起來像主生物的縮小同類，而不是單純的一顆球。
+ * 每一隻都沿用主角的「水母膠質軀體 + 裙擺薄膜 + 體內咬合齒輪 +
+ * 兩顆腺體與一顆核心 + 黏液灘」：同一套材質與 shader，只是少了
+ * 主角的電路板、護環、活塞、蒸汽機等複雜器官。
  */
 export class BackgroundLife {
   constructor({ glowTexture, seed = 20261113 } = {}) {
@@ -23,163 +36,99 @@ export class BackgroundLife {
 
     this.all = [];
 
-    this.migrantTimer = 1.6;
-    this.maxMigrants = 5;
+    // 場上獵物減量：徘徊者 3 隻、同時最多 2 隻過境，生成間隔也拉長
+    this.migrantTimer = 2.8;
+    this.maxMigrants = 2;
 
-    // 共用幾何體（省記憶體與建立成本）
-    this.bodyGeo = new THREE.SphereGeometry(1, 20, 14);
-    this.coreGeo = new THREE.SphereGeometry(1, 12, 10);
-    this.skirtGeo = new THREE.CylinderGeometry(0.7, 1.15, 0.28, 18, 1, true);
-    this.baseGeo = new THREE.CircleGeometry(1.05, 20);
-    this.tentGeo = new THREE.SphereGeometry(1, 8, 6);
+    // 共用幾何與材質（每隻小個體共用，不重複建立）
+    this.coreGeo = markShared(new THREE.SphereGeometry(0.14, 12, 10));
+    this.orbGeo = markShared(new THREE.SphereGeometry(0.095, 10, 8));
+    this.shaftGeo = markShared(new THREE.CylinderGeometry(0.03, 0.03, 0.68, 8));
+    this.shadowGeo = markShared(new THREE.PlaneGeometry(1, 1));
+    this.deathShardGeo = markShared(new THREE.DodecahedronGeometry(0.12, 0));
+    this.gooGeo = markShared(new THREE.SphereGeometry(0.12, 8, 6));
+    this.flashGeo = markShared(new THREE.SphereGeometry(1, 16, 12));
+    this.deathRingGeo = markShared(new THREE.RingGeometry(0.82, 1.0, 48));
 
-    this.glowMaterial = new THREE.SpriteMaterial({
+    this.shadowMat = new THREE.MeshBasicMaterial({
       map: glowTexture ?? null,
-      color: 0x39ffd8,
+      color: 0x050a12,
       transparent: true,
-      opacity: 0.4,
-      blending: THREE.AdditiveBlending,
+      opacity: 0.46,
       depthWrite: false,
     });
+    this.shadowMat.userData.shared = true;
 
-    this._buildWanderers(8);
-  }
+    this.shaftMat = new THREE.MeshPhysicalMaterial({
+      color: 0x333a3f,
+      metalness: 0.95,
+      roughness: 0.26,
+      clearcoat: 0.5,
+      clearcoatRoughness: 0.2,
+    });
+    this.shaftMat.userData.shared = true;
 
-  // ── 建立一隻小史萊姆 ─────────────────────────────────────────────
-  _createMini(x, z, size, state) {
-    const holder = new THREE.Group();
-    const roll = this.rand();
-
-    // 三種色系：青綠、琥珀、湖藍
-    let bodyColor, emissive, coreColor, glowColor;
-    if (roll > 0.66) {
-      bodyColor = 0x6ed98f;
-      emissive = 0x1a5a35;
-      coreColor = 0xcfffe0;
-      glowColor = 0x8dff9f;
-    } else if (roll > 0.33) {
-      bodyColor = 0x3fd3b3;
-      emissive = 0x0e4d43;
-      coreColor = 0xdffcff;
-      glowColor = 0x39ffd8;
-    } else {
-      bodyColor = 0xf0a85a;
-      emissive = 0x5a3310;
-      coreColor = 0xfff0cc;
-      glowColor = 0xffc66d;
-    }
-
-    const material = new THREE.MeshStandardMaterial({
-      color: bodyColor,
-      emissive,
-      emissiveIntensity: 0.75,
-      roughness: 0.16,
-      metalness: 0.22,
-      transparent: true,
-      opacity: 0.92,
-      flatShading: false,
+    this.deathShardMaterial = new THREE.MeshStandardMaterial({
+      color: 0x252a2b,
+      metalness: 0.78,
+      roughness: 0.36,
     });
 
-    // 主體：壓扁的膠體（同種、黏稠）
-    const body = new THREE.Mesh(this.bodyGeo, material);
-    body.scale.set(size * 1.32, size * 0.62, size * 1.18);
-    body.position.y = size * 0.44;
-    body.castShadow = false;
-    body.receiveShadow = false;
-    holder.add(body);
-
-    // 內核：比較亮、在體內微微浮動
-    const coreMat = new THREE.MeshStandardMaterial({
-      color: coreColor,
-      emissive: coreColor,
-      emissiveIntensity: 1.0,
-      roughness: 0.35,
-      metalness: 0.0,
-      transparent: true,
-      opacity: 0.5,
-    });
-    const core = new THREE.Mesh(this.coreGeo, coreMat);
-    core.scale.setScalar(size * 0.38);
-    core.position.set(size * 0.08, size * 0.46, size * 0.05);
-    holder.add(core);
-
-    // 下緣裙擺：讓底部像攤開的黏液
-    const skirtMat = new THREE.MeshStandardMaterial({
-      color: bodyColor,
-      emissive,
-      emissiveIntensity: 0.4,
-      roughness: 0.28,
-      metalness: 0.08,
-      transparent: true,
-      opacity: 0.6,
-      side: THREE.DoubleSide,
-    });
-    const skirt = new THREE.Mesh(this.skirtGeo, skirtMat);
-    skirt.scale.set(size * 1.05, size, size * 1.05);
-    skirt.position.y = size * 0.16;
-    holder.add(skirt);
-
-    // 貼地濕痕
-    const baseMat = new THREE.MeshBasicMaterial({
-      color: bodyColor,
-      transparent: true,
-      opacity: 0.18,
-      depthWrite: false,
-    });
-    const base = new THREE.Mesh(this.baseGeo, baseMat);
-    base.rotation.x = -Math.PI / 2;
-    base.position.y = 0.012;
-    base.scale.setScalar(size * 1.15);
-    holder.add(base);
-
-    const glowMat = this.glowMaterial.clone();
-    glowMat.color.setHex(glowColor);
-    const glow = new THREE.Sprite(glowMat);
-    glow.scale.setScalar(size * 3.2);
-    glow.position.y = size * 0.55;
-    holder.add(glow);
-
-    // 小小的高光點，增加「濕潤」細節
-    const glint = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: this.glowTexture ?? null,
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.35,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    glint.scale.setScalar(size * 0.55);
-    glint.position.set(-size * 0.28, size * 0.72, size * 0.32);
-    holder.add(glint);
-
-    // 電力竄動/閃爍：體表偶爾亮起電弧光點
-    const zap = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: this.glowTexture ?? null,
-        color: glowColor,
+    // 爆開後留在地上的黏液攤：每片有自己的材質才能獨立淡出。
+    this.splats = [];
+    const splatGeo = new THREE.CircleGeometry(1, 22);
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x2f7a66,
         transparent: true,
         opacity: 0,
-        blending: THREE.AdditiveBlending,
         depthWrite: false,
-      })
-    );
-    zap.scale.setScalar(size * 0.9);
-    zap.position.set(size * 0.25, size * 0.55, size * 0.2);
-    holder.add(zap);
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(splatGeo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.y = 0.024;
+      mesh.visible = false;
+      mesh.renderOrder = 2;
+      this.group.add(mesh);
+      this.splats.push({ mesh, life: 1, duration: 1 });
+    }
+    this.splatCursor = 0;
 
-    // 體內齒輪（同種機械共生細節）
-    const gears = [];
+    this._buildWanderers(3);
+  }
+
+  // ── 建立一隻小史萊姆（同物種、低複雜度） ───────────────────────────
+  _createMini(x, z, size, state) {
+    const holder = new THREE.Group();
+
+    // rig 以「主角比例 1.0」製作，再整體縮放成小個體
+    const rig = new THREE.Group();
+    rig.scale.setScalar(size);
+    holder.add(rig);
+
+    const bodyHolder = new THREE.Group();
+    bodyHolder.position.y = 0.68;
+    rig.add(bodyHolder);
+
+    // 同款水母膠質軀體（和主角共用 shader，只是沒有複雜器官）
+    const body = createSlimeBody({ radius: BODY_RADIUS });
+    bodyHolder.add(body.mesh);
+
+    // 同款裙擺薄膜
+    const skirt = createSlimeSkirt({ topRadius: 0.82, bottomRadius: 1.52, height: 0.74 });
+    skirt.mesh.position.y = -0.34;
+    bodyHolder.add(skirt.mesh);
+
+    // 體內齒輪：同一套咬合構造，數量減少（2 顆主輪 + 1 顆琥珀小輪）
     const gearRig = new THREE.Group();
-    gearRig.position.set(0, size * 0.42, 0);
-    gearRig.scale.setScalar(size * 0.55);
-    gearRig.rotation.set(-0.2, 0.15, 0.1);
-    holder.add(gearRig);
-
+    gearRig.rotation.set(-0.22, 0.18, 0.08);
+    bodyHolder.add(gearRig);
+    const gears = [];
     const gearDefs = [
-      { x: -0.08, y: 0.0, r: 0.22, teeth: 6, spin: 2.6, color: 0xaab6c2 },
-      { x: 0.12, y: 0.05, r: 0.16, teeth: 5, spin: -3.4, color: 0xd0d8e2, emissive: 0x102028 },
+      { x: -0.46, y: -0.06, r: 0.40, teeth: 10, spin: 2.4, color: 0x77828a, z: -0.04 },
+      { x: 0.26, y: -0.08, r: 0.27, teeth: 7, spin: -3.6, color: 0x9ba4a8, z: 0.02 },
+      { x: -0.46, y: 0.46, r: 0.20, teeth: 6, spin: -4.4, color: 0x9a6228, z: 0.04, emissive: 0x241000 },
     ];
     for (const gd of gearDefs) {
       const gear = new Gear({
@@ -189,32 +138,96 @@ export class BackgroundLife {
         spin: gd.spin,
         emissive: gd.emissive ?? 0x000000,
       });
-      gear.mesh.position.set(gd.x, gd.y, 0.06);
+      gear.mesh.position.set(gd.x, gd.y, gd.z);
       gearRig.add(gear.mesh);
       gears.push(gear);
     }
+    const driveShaft = new THREE.Mesh(this.shaftGeo, this.shaftMat);
+    driveShaft.rotation.x = Math.PI / 2;
+    driveShaft.position.set(-0.16, 0.02, -0.16);
+    gearRig.add(driveShaft);
+
+    // 體內核心（暖橘色心跳）與兩顆螢光腺體（青 / 琥珀）
+    const core = new THREE.Mesh(
+      this.coreGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xffb04a,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    core.position.set(-0.05, -0.02, 0.1);
+    core.renderOrder = 4;
+    bodyHolder.add(core);
+
+    const glands = [];
+    const glandDefs = [
+      { x: 0.30, y: 0.10, z: 0.24, color: 0x25ffd8, halo: 1.25, phase: 0 },
+      { x: -0.32, y: -0.02, z: 0.18, color: 0xff9a2e, halo: 1.1, phase: 2.1 },
+    ];
+    for (const gd of glandDefs) {
+      const orb = new THREE.Mesh(
+        this.orbGeo,
+        new THREE.MeshBasicMaterial({
+          color: gd.color,
+          transparent: true,
+          opacity: 0.95,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      orb.position.set(gd.x, gd.y, gd.z);
+      orb.renderOrder = 4;
+      bodyHolder.add(orb);
+
+      const halo = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: this.glowTexture ?? null,
+          color: gd.color,
+          transparent: true,
+          opacity: 0.55,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          depthTest: false,
+        })
+      );
+      halo.position.copy(orb.position);
+      halo.scale.setScalar(gd.halo);
+      halo.renderOrder = 6;
+      bodyHolder.add(halo);
+      glands.push({ orb, halo, base: gd.halo, phase: gd.phase });
+    }
+
+    // 貼地黏液灘（同款 shader）與接觸陰影
+    const pool = createSlimePool({ radius: 3.2 });
+    pool.mesh.scale.setScalar(size * 0.86);
+    pool.mesh.position.y = 0.012 + this.all.length * 0.0002;
+    holder.add(pool.mesh);
+
+    const shadow = new THREE.Mesh(this.shadowGeo, this.shadowMat);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.006;
+    shadow.scale.setScalar(4.1 * size);
+    shadow.renderOrder = 1;
+    holder.add(shadow);
 
     holder.position.set(x, 0, z);
     this.group.add(holder);
 
     const item = {
       holder,
+      rig,
+      bodyHolder,
       body,
-      core,
       skirt,
-      base,
-      glow,
-      glint,
-      zap,
-      material,
-      coreMat,
-      skirtMat,
-      baseMat,
-      glowMat,
-      glintMat: glint.material,
-      zapMat: zap.material,
-      gears,
       gearRig,
+      gears,
+      core,
+      glands,
+      pool,
+      shadow,
       size,
       state,
       stateTime: 0,
@@ -222,20 +235,23 @@ export class BackgroundLife {
       dir: 1,
       speed: 1.2,
       phase: this.rand() * Math.PI * 2,
+      walk: 0.3,
+      gearSpeed: 0.9,
       life: 0,
       baseX: x,
       baseZ: z,
       rangeX: range(this.rand, 1.2, 3.2),
       collapseT: 0,
-      hueRoll: roll,
-      zapTimer: this.rand() * 1.5,
-      zapLife: 1,
       compress: 0,
       attractTimer: 0,
       attractReturn: null,
       attractX: x,
       attractZ: z,
       orbitDist: 3,
+      deathFragments: [],
+      deathFlash: null,
+      deathRing: null,
+      deathBurst: false,
     };
 
     this.all.push(item);
@@ -246,57 +262,87 @@ export class BackgroundLife {
   _buildWanderers(count) {
     const rand = this.rand;
     for (let i = 0; i < count; i++) {
-      const size = range(rand, 0.22, 0.46);
+      const size = range(rand, 0.36, 0.54);
       const item = this._createMini(
-        range(rand, -34, 34),
+        range(rand, -32, 32),
         range(rand, -30, -13),
         size,
         'wander'
       );
-      item.speed = range(rand, 0.16, 0.4);
+      item.speed = range(rand, 0.16, 0.34);
       item.baseX = item.holder.position.x;
       item.baseZ = item.holder.position.z;
-      item.rangeX = range(rand, 1.4, 5.0);
+      item.rangeX = range(rand, 1.4, 4.6);
     }
   }
 
   // ── 從左邊或右邊跑進場 ─────────────────────────────────────────
   spawnMigrant(fromLeft = this.rand() < 0.5) {
     const rand = this.rand;
-    const size = range(rand, 0.36, 0.62);
-    const z = range(rand, -17.5, 2.2);
+    const size = range(rand, 0.56, 0.72);
+    const z = range(rand, -16.5, 1.8);
     const x = fromLeft ? -27 : 27;
 
     const item = this._createMini(x, z, size, 'migrate');
     item.dir = fromLeft ? 1 : -1;
-    item.speed = range(rand, 1.1, 2.0);
+    item.speed = range(rand, 1.05, 1.75);
     item.phase = rand() * Math.PI * 2;
 
     return item;
   }
 
-  // ── 主生物分裂出來的新個體 ─────────────────────────────────────
-  spawnOffspring(position, size = 0.6) {
-    const item = this._createMini(position.x, position.z, size, 'offspring');
+  // ── 主生物繁殖出來的新個體 ─────────────────────────────────────
+  // 先在零件球的位置（空中）成形，接著一邊往外飄離母體、一邊慢慢降到地面。
+  // 命名保留 spawnOffspring，供 creature.js 在 birth 階段呼叫。
+  spawnOffspring(position, size = 0.62, opts = {}) {
+    const item = this._createMini(position.x, position.z, size, 'descend');
     const rand = this.rand;
-    item.dir = rand() < 0.5 ? -1 : 1;
+
+    // 以母體位置為基準，決定往哪個方向離開
+    const away = opts.awayFrom ?? position;
+    let dx = position.x - away.x;
+    let dz = position.z - away.z;
+    let len = Math.hypot(dx, dz);
+    if (len < 0.05) {
+      const a = rand() * Math.PI * 2;
+      dx = Math.cos(a);
+      dz = Math.sin(a);
+      len = 1;
+    }
+    dx /= len;
+    dz /= len;
+
+    // 往外飄遠一點（3.2～4.6 公尺），再加一點側向偏移，不要直線後退
+    const dist = range(rand, 3.2, 4.6);
+    const side = (rand() < 0.5 ? -1 : 1) * range(rand, 0.6, 1.8);
+    const tx = THREE.MathUtils.clamp(position.x + dx * dist - dz * side, -23, 23);
+    const tz = THREE.MathUtils.clamp(position.z + dz * dist + dx * side, -19, 2.4);
+
+    const y0 = opts.y ?? 1.85;
+    item.holder.position.set(position.x, y0, position.z);
+    item.descend = {
+      t: 0,
+      dur: range(rand, 2.7, 3.6),
+      x0: position.x,
+      z0: position.z,
+      x1: tx,
+      z1: tz,
+      y0,
+    };
+    item.dir = dx >= 0 ? 1 : -1;
     item.speed = range(rand, 0.55, 0.95);
     item.life = range(rand, 8, 14);
     item.phase = rand() * Math.PI * 2;
-
-    // 出生時先「彈」一下
-    item.body.scale.y = size * 1.9;
     return item;
   }
 
   /** 在指定位置生成一隻個體（滑鼠右鍵用） */
-  spawnAt(x, z, size = 0.46 + this.rand() * 0.16) {
+  spawnAt(x, z, size = 0.56 + this.rand() * 0.16) {
     const item = this._createMini(x, z, size, 'wander');
     item.baseX = x;
     item.baseZ = z;
-    item.rangeX = range(this.rand, 1.0, 2.6);
-    item.speed = range(this.rand, 0.18, 0.38);
-    item.body.scale.y = size * 1.7;
+    item.rangeX = range(this.rand, 1.0, 2.4);
+    item.speed = range(this.rand, 0.18, 0.36);
     return item;
   }
 
@@ -381,6 +427,7 @@ export class BackgroundLife {
       prey.state = 'migrate';
       prey.dir = prey.holder.position.x < 0 ? -1 : 1;
       prey.speed = 1.4;
+      prey.rig.scale.setScalar(prey.size);
     }
   }
 
@@ -399,6 +446,86 @@ export class BackgroundLife {
     prey.state = 'collapse';
     prey.collapseT = 0;
     prey.explode = !!opts.explode;
+    if (prey.explode) {
+      prey.deathFragments = [];
+      prey.deathBurst = false;
+      // 死亡分成三段：攤平成黏液 → 往內擠壓蓄力 → 爆開。
+      // 碎片先建好但隱藏，等真正爆開那一刻才放出去，才不會一死就散光。
+      const count = 24;
+      for (let i = 0; i < count; i++) {
+        const isGoo = i < 16;
+        let material;
+        if (isGoo) {
+          material = new THREE.MeshStandardMaterial({
+            color: i % 3 === 0 ? 0x164a46 : 0x0d1b1e,
+            emissive: i % 2 === 0 ? 0x10685c : 0x5c2b0a,
+            emissiveIntensity: 0.85,
+            roughness: 0.24,
+            metalness: 0.18,
+            transparent: true,
+            opacity: 1,
+          });
+        } else {
+          material = this.deathShardMaterial.clone();
+          material.transparent = true;
+        }
+        const fragment = new THREE.Mesh(isGoo ? this.gooGeo : this.deathShardGeo, material);
+        const a = (i / count) * Math.PI * 2 + this.rand() * 0.5;
+        const speed = 2.2 + this.rand() * 3.6;
+        fragment.userData.velocity = new THREE.Vector3(
+          Math.cos(a) * speed,
+          0.6 + this.rand() * 2.4,
+          Math.sin(a) * speed
+        );
+        fragment.position.set(
+          Math.cos(a) * 0.16,
+          prey.size * (0.35 + this.rand() * 0.35),
+          Math.sin(a) * 0.16
+        );
+        const s = (isGoo ? 0.8 : 0.6) + this.rand() * 1.5;
+        fragment.scale.set(s * (0.7 + this.rand() * 0.6), s * (isGoo ? 0.55 : 0.9), s);
+        fragment.visible = false;
+        prey.holder.add(fragment);
+        prey.deathFragments.push(fragment);
+      }
+
+      // 爆閃球：一瞬間把整隻獵物蓋成白光，接著迅速退成外圈
+      const flash = new THREE.Mesh(
+        this.flashGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xf2ffff,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      flash.position.y = 0.36 * prey.size;
+      flash.renderOrder = 9;
+      flash.visible = false;
+      prey.holder.add(flash);
+      prey.deathFlash = flash;
+
+      // 貼地衝擊環：擠壓時先往內收，爆開後再往外擴散
+      const ring = new THREE.Mesh(
+        this.deathRingGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x9dfff0,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.045;
+      ring.renderOrder = 8;
+      ring.visible = false;
+      prey.holder.add(ring);
+      prey.deathRing = ring;
+    }
   }
 
   /** 獵捕壓制：被擠壓成扁平狀（0~1） */
@@ -407,28 +534,57 @@ export class BackgroundLife {
     prey.compress = THREE.MathUtils.clamp(amount, 0, 1);
   }
 
+  /** 在地面留下一片黏液攤，慢慢乾掉淡出。 */
+  splat(x, z, size, color) {
+    const item = this.splats[this.splatCursor];
+    this.splatCursor = (this.splatCursor + 1) % this.splats.length;
+    item.mesh.position.set(x, 0.024, z);
+    item.mesh.rotation.z = Math.random() * Math.PI * 2;
+    item.mesh.scale.setScalar(size * (0.9 + Math.random() * 0.4));
+    item.mesh.material.color.setHex(color);
+    item.mesh.material.opacity = 0.62;
+    item.mesh.visible = true;
+    item.life = 0;
+    item.duration = 2.4 + Math.random() * 1.2;
+  }
+
   _remove(index) {
     const item = this.all[index];
     this.group.remove(item.holder);
-    item.material.dispose();
-    item.coreMat.dispose();
-    item.skirtMat.dispose();
-    item.baseMat.dispose();
-    item.glowMat.dispose();
-    item.glintMat.dispose();
-    item.zapMat.dispose();
+    item.holder.traverse((object) => {
+      if (object.isMesh && object.geometry && !object.geometry.userData.shared) {
+        object.geometry.dispose();
+      }
+      if ((object.isMesh || object.isSprite) && object.material && !object.material.userData.shared) {
+        const mats = Array.isArray(object.material) ? object.material : [object.material];
+        for (const mat of mats) mat.dispose();
+      }
+    });
     this.all.splice(index, 1);
   }
 
   update(dt, time) {
-    // ── 定時讓新的個體從左右兩側進場 ─────────────────────────────
+    // ── 地上的黏液攤：先往外滲開、再慢慢乾掉 ───────────────────
+    for (const item of this.splats) {
+      if (!item.mesh.visible) continue;
+      item.life += dt;
+      const t = item.life / item.duration;
+      if (t >= 1) {
+        item.mesh.visible = false;
+        continue;
+      }
+      item.mesh.scale.multiplyScalar(1 + dt * 0.22);
+      item.mesh.material.opacity = Math.pow(1 - t, 1.6) * 0.62;
+    }
+
+    // ── 定時讓新的個體從左右兩側進場（場上總量維持精簡） ──────────
     this.migrantTimer -= dt;
     let migrating = 0;
     for (const m of this.all) if (m.state === 'migrate') migrating++;
 
     if (this.migrantTimer <= 0 && migrating < this.maxMigrants) {
       this.spawnMigrant();
-      this.migrantTimer = range(this.rand, 2.0, 4.2);
+      this.migrantTimer = range(this.rand, 5.0, 9.0);
     }
 
     for (let i = this.all.length - 1; i >= 0; i--) {
@@ -437,58 +593,133 @@ export class BackgroundLife {
 
       const p = m.holder.position;
       const size = m.size;
+      const rig = m.rig;
+      const body = m.body;
+      const skirt = m.skirt;
 
-      const animateParts = (sx, sy, sz, bob, lean = 0, glow = 0.35) => {
-        m.body.scale.set(size * sx, size * sy, size * sz);
-        m.body.position.y = bob;
-        m.skirt.scale.set(size * (0.95 + (sx - 1.32) * 0.4), size * 0.95, size * (0.95 + (sz - 1.18) * 0.4));
-        m.skirt.position.y = bob * 0.38;
-        m.base.scale.setScalar(size * (1.0 + (sx - 1.32) * 0.5));
-        m.core.position.set(
-          Math.sin(time * 2.2 + m.phase) * size * 0.08,
-          bob + size * (0.02 + sy * 0.08),
-          Math.cos(time * 1.7 + m.phase) * size * 0.06
+      // 和主角同一套姿勢語言：sx/sy/sz 以「主角休息比例」為 1，
+      // 縮放水母傘帽＋裙擺、寫入 shader 呼吸、帶動齒輪與腺體。
+      const animateParts = (sx, sy, sz, bob, lean = 0, glow = 0.35, opts = {}) => {
+        const nx = sx / 1.32;
+        const ny = Math.max(0.22, sy / 0.62);
+        const nz = sz / 1.18;
+        rig.position.set(0, bob, 0);
+        rig.rotation.set(opts.pitch ?? 0, lean, opts.roll ?? 0);
+        rig.scale.set(
+          size * (opts.scaleX ?? 1),
+          size * (opts.scaleY ?? 1),
+          size * (opts.scaleZ ?? 1)
         );
-        const corePulse = 0.34 + Math.sin(time * 3.4 + m.phase) * 0.04;
-        m.core.scale.setScalar(size * corePulse);
-        m.glowMat.opacity = glow;
-        m.glow.position.y = bob + size * 0.12;
-        m.glint.position.set(-size * 0.24, bob + size * 0.28, size * 0.28);
-        m.glint.material.opacity = 0.22 + glow * 0.25;
-        m.holder.rotation.y = lean;
+        rig.visible = true;
 
-        // 體內齒輪轉動
-        if (m.gearRig) m.gearRig.rotation.y += dt * 0.6;
-        if (m.gears) for (const g of m.gears) g.update(dt, 1.0);
+        body.mesh.scale.set(BODY_RADIUS * nx, BODY_RADIUS * ny, BODY_RADIUS * nz);
+        skirt.mesh.scale.set(nx, ny, nz);
+        skirt.mesh.position.z = -(opts.drag ?? 0.12) * 0.35;
 
-        // 電力竄動與閃爍
-        m.zapTimer -= dt;
-        if (m.zapLife < 1) m.zapLife += dt / 0.12;
-        if (m.zapTimer <= 0 && m.zapLife >= 1) {
-          m.zapTimer = 0.6 + Math.random() * 1.8;
-          m.zapLife = 0;
-          const a = Math.random() * Math.PI * 2;
-          m.zap.position.set(Math.cos(a) * size * 0.45, bob + size * 0.2, Math.sin(a) * size * 0.45);
-          m.zap.scale.setScalar(size * (0.6 + Math.random() * 0.6));
+        const pulseVal = THREE.MathUtils.clamp((1 - ny) * 2.6 + (opts.pulse ?? 0), -1, 1);
+        const fade = opts.fade ?? 1;
+        const bu = body.uniforms;
+        bu.uTime.value = time;
+        bu.uWalk.value = opts.walk ?? m.walk;
+        bu.uPulse.value = pulseVal;
+        bu.uDrag.value = opts.drag ?? 0.12;
+        bu.uDormant.value = 0;
+        bu.uBall.value = 0;
+        bu.uScatter.value = 0;
+        bu.uBeacon.value = opts.beacon ?? 0;
+        bu.uHuntAttract.value = 0;
+        bu.uFade.value = fade;
+
+        const su = skirt.uniforms;
+        su.uTime.value = time;
+        su.uWalk.value = bu.uWalk.value;
+        su.uPulse.value = pulseVal;
+        su.uDrag.value = bu.uDrag.value;
+        su.uDormant.value = 0;
+        su.uHide.value = 0;
+        su.uFade.value = fade;
+
+        m.gearSpeed = 0.7 + m.walk * 1.8;
+        for (const gear of m.gears) gear.update(dt, m.gearSpeed);
+
+        m.core.scale.setScalar(0.9 + 0.1 * Math.sin(time * 2.4 + m.phase) + glow * 0.22);
+        m.core.material.opacity = (0.65 + glow * 0.3) * fade;
+        for (const g of m.glands) {
+          const gp = 0.9 + Math.sin(time * 3.1 + g.phase) * 0.12;
+          g.orb.scale.setScalar(gp * (0.78 + glow * 0.4));
+          g.halo.scale.setScalar(g.base * (0.82 + glow * 0.5));
+          g.halo.material.opacity = (0.38 + glow * 0.35) * fade;
         }
-        m.zap.material.opacity = Math.sin(Math.min(1, m.zapLife) * Math.PI) * 0.95;
+
+        m.pool.uniforms.uTime.value = time;
+        m.pool.uniforms.uLift.value = Math.min(1, bob * 1.3);
+        m.pool.mesh.scale.setScalar(size * 0.86 * (0.94 + (sx - 1.32) * 0.16));
+        m.pool.mesh.visible = fade > 0.35;
+        m.shadow.visible = fade > 0.2;
+        m.shadow.scale.setScalar(4.1 * size * (1 - Math.min(0.3, bob * 0.5)));
       };
 
-      if (m.state === 'attracted') {
+      if (m.state === 'descend') {
+        // 誕生後：在空中飄離母體、像水母一樣慢慢沉到地面
+        const d = m.descend;
+        d.t += dt;
+        const k = Math.min(1, d.t / d.dur);
+        const hk = 1 - Math.pow(1 - k, 2.2); // 水平先快後慢飄開
+        p.x = THREE.MathUtils.lerp(d.x0, d.x1, hk);
+        p.z = THREE.MathUtils.lerp(d.z0, d.z1, hk);
+
+        const vk = Math.pow(1 - k, 1.45); // 垂直慢慢沉下
+        const floatBob = Math.sin(time * 2.1 + m.phase) * 0.12 * vk;
+        p.y = Math.max(0, d.y0 * vk + floatBob);
+
+        m.walk = 0.35;
+        const breathe = 0.5 + 0.5 * Math.sin(time * 2.6 + m.phase);
+        const fade = Math.min(1, d.t / 0.18);
+        animateParts(
+          1.42 + breathe * 0.08,
+          0.5 - breathe * 0.1,
+          1.2,
+          0,
+          m.dir * 0.28 + Math.sin(time * 1.7 + m.phase) * 0.1,
+          0.36 + breathe * 0.22,
+          {
+            walk: 0.3,
+            pulse: 0.35 + breathe * 0.35,
+            drag: 0.22,
+            fade,
+            pitch: k * 0.12,
+            roll: Math.sin(time * 1.4 + m.phase) * 0.08,
+          }
+        );
+        // 空中不留下地面黏液灘；影子留在正下方地面上，越高越小
+        m.pool.mesh.visible = false;
+        m.shadow.visible = fade > 0.2;
+        m.shadow.position.y = 0.006 - p.y;
+        m.shadow.scale.setScalar(4.1 * size * (1 - Math.min(0.32, p.y * 0.11)));
+
+        if (k >= 1) {
+          p.y = 0;
+          m.state = 'offspring';
+          m.stateTime = 0;
+          m.shadow.position.y = 0.006;
+        }
+      } else if (m.state === 'attracted') {
         // 被主角的共振波吸住：一邊跳一邊往發波者靠近，離開後回到原本行為
         m.attractTimer -= dt;
+        m.walk = 0.75;
         const t = time * 4.6 + m.phase;
         const hop = Math.abs(Math.sin(t));
         const dx = m.attractX - p.x;
         const dz = m.attractZ - p.z;
-        const face = Math.abs(dx) + Math.abs(dz) > 0.01 ? Math.atan2(dx, dz) : m.holder.rotation.y;
+        const face = Math.abs(dx) + Math.abs(dz) > 0.01 ? Math.atan2(dx, dz) : rig.rotation.y;
         animateParts(
           1.34 - hop * 0.08,
           0.54 + hop * 0.26,
           1.14,
-          size * 0.42 + hop * size * 0.12,
-          THREE.MathUtils.lerp(m.holder.rotation.y, face, 0.18),
-          0.34 + hop * 0.2
+          size * (0.04 + hop * 0.22),
+          THREE.MathUtils.lerp(rig.rotation.y, face, 0.18),
+          0.34 + hop * 0.2,
+          { walk: 0.8, pulse: hop * 0.5, beacon: 0.45, drag: 0.16 }
         );
 
         if (m.attractTimer <= 0) {
@@ -496,44 +727,52 @@ export class BackgroundLife {
             m.state = 'wander';
             m.baseX = p.x;
             m.baseZ = p.z;
-            m.rangeX = range(this.rand, 1.0, 2.6);
+            m.rangeX = range(this.rand, 1.0, 2.4);
             m.stateTime = 0;
           } else {
             m.state = 'migrate';
             m.dir = p.x < 0 ? -1 : 1;
-            m.speed = range(this.rand, 1.0, 1.8);
+            m.speed = range(this.rand, 1.0, 1.7);
             m.stateTime = 0;
           }
         }
       } else if (m.state === 'wander') {
+        m.walk = 0.32;
         const t = time * m.speed + m.phase;
         p.x = m.baseX + Math.sin(t) * m.rangeX;
-        p.z = m.baseZ + Math.cos(t * 0.7) * 1.1;
+        p.z = m.baseZ + Math.cos(t * 0.7) * 0.9;
         const pulse = Math.abs(Math.sin(t * 1.7));
         animateParts(
           1.36 - pulse * 0.10,
           0.54 + pulse * 0.18,
           1.18 - pulse * 0.06,
-          size * 0.42 + pulse * size * 0.1,
-          Math.cos(t) * 0.55,
-          0.24 + pulse * 0.18
+          size * (0.03 + pulse * 0.09),
+          Math.cos(t) * 0.5,
+          0.24 + pulse * 0.18,
+          { walk: 0.32, pulse: pulse * 0.3 }
         );
       } else if (m.state === 'migrate') {
+        m.walk = 0.85;
         p.x += m.dir * m.speed * dt;
         p.z += Math.sin(time * 1.1 + m.phase) * 0.28 * dt;
 
         const hop = Math.abs(Math.sin(time * 3.4 + m.phase));
         animateParts(
-          1.42 * (1.04 - hop * 0.08),
-          0.50 + hop * 0.28,
+          1.40 * (1.04 - hop * 0.08),
+          0.52 + hop * 0.26,
           1.14,
-          size * 0.36 + hop * size * 0.16,
-          m.dir * 0.32 + Math.sin(time * 2.1 + m.phase) * 0.06,
-          0.32 + hop * 0.22
+          size * (0.04 + hop * 0.22),
+          m.dir * 0.30 + Math.sin(time * 2.1 + m.phase) * 0.06,
+          0.32 + hop * 0.22,
+          { walk: 0.85, pulse: hop * 0.55, drag: 0.2 }
         );
 
-        if (p.x > 28.5 || p.x < -28.5) this._remove(i);
+        if (p.x > 28.5 || p.x < -28.5) {
+          this._remove(i);
+          continue;
+        }
       } else if (m.state === 'offspring') {
+        m.walk = 0.55;
         const wob = time * m.speed + m.phase;
         p.x += Math.cos(wob * 0.7) * m.speed * dt;
         p.z += Math.sin(wob * 0.55) * m.speed * dt * 0.8;
@@ -541,17 +780,18 @@ export class BackgroundLife {
         const hop = Math.abs(Math.sin(wob * 4.2));
         animateParts(
           1.34 * (1.08 - hop * 0.10),
-          0.56 + hop * 0.24,
+          0.56 + hop * 0.22,
           1.12,
-          size * 0.38 + hop * size * 0.12,
-          Math.cos(wob * 0.7) * 0.7,
-          0.28 + hop * 0.16
+          size * (0.03 + hop * 0.13),
+          Math.cos(wob * 0.7) * 0.65,
+          0.28 + hop * 0.16,
+          { walk: 0.55, pulse: hop * 0.35 }
         );
 
         if (m.stateTime > m.life) {
           m.state = 'migrate';
           m.dir = p.x < 0 ? -1 : 1;
-          m.speed = 1.35;
+          m.speed = 1.3;
         }
       } else if (m.state === 'caught') {
         const jitter = Math.sin(time * 46 + m.phase) * 0.018;
@@ -559,59 +799,138 @@ export class BackgroundLife {
         p.z += Math.cos(time * 39 + m.phase) * 0.018;
 
         const c = m.compress || 0;
-        // 被吸引/托拽時拉長顫抖；被壓扁時往四周攤開變薄
+        // 被吸引/拖拽時拉長顫抖；被壓扁時往四周攤開變薄
         const pull = Math.min(1, m.stateTime / 0.6);
-        const sx = 1.22 - pull * 0.18 + c * 1.25;
-        const sy = 0.62 + pull * 0.55 - c * 0.42;
-        const sz = 1.06 - pull * 0.14 + c * 1.05;
-        const bob = size * 0.44 + pull * size * 0.18 - c * size * 0.18;
+        const sx = 1.36 - pull * 0.18 + c * 0.95;
+        const sy = 0.64 + pull * 0.20 - c * 0.34;
+        const sz = 1.18 - pull * 0.14 + c * 0.8;
         animateParts(
           sx,
-          Math.max(0.12, sy),
+          Math.max(0.22, sy),
           sz,
-          bob,
-          m.holder.rotation.y + dt * (2.2 + c * 1.5),
-          0.55 + Math.sin(time * 12) * 0.12
+          size * (0.05 + pull * 0.05 - c * 0.02),
+          rig.rotation.y + dt * (2.2 + c * 1.5),
+          0.55 + Math.sin(time * 12) * 0.12,
+          {
+            walk: 0.2,
+            pulse: c * 0.9,
+            scaleX: 1 + c * 0.45,
+            scaleY: Math.max(0.32, 1 - c * 0.46),
+            scaleZ: 1 + c * 0.42,
+          }
         );
-        m.coreMat.emissiveIntensity = 1.4 + Math.sin(time * 18) * 0.25 + c * 0.6;
       } else if (m.state === 'collapse') {
         m.collapseT += dt;
-        const dur = m.explode ? 0.45 : 0.9;
+        const dur = m.explode ? 1.18 : 0.9;
         const t = Math.min(1, m.collapseT / dur);
 
         if (m.explode) {
-          // 破裂爆開：瞬間炸散、碎片感（快速膨脹後消失）
-          const pop = Math.sin(Math.min(1, t * 1.4) * Math.PI);
-          const sx = 1.25 + pop * 2.8 + t * 0.8;
-          const sy = 0.55 + pop * 0.9 - t * 0.5;
-          const sz = 1.1 + pop * 2.4 + t * 0.7;
-          animateParts(sx, sy, sz, size * (0.4 + pop * 0.25 - t * 0.2), m.holder.rotation.y + t * 8, 0.7 * (1 - t));
-          m.holder.position.y = pop * 0.25;
-          const a = Math.max(0, 1 - t * 1.15);
-          m.material.opacity = 0.9 * a;
-          m.coreMat.opacity = 0.7 * a;
-          m.skirtMat.opacity = 0.4 * a;
-          m.baseMat.opacity = 0.12 * a;
-          m.glint.material.opacity = 0.5 * a;
+          // 死亡三段式：①攤平成黏液灘 → ②往中心擠壓蓄力 → ③爆開噴濺。
+          const FLAT = 0.34;
+          const SQUASH = 0.56;
+
+          if (t < FLAT) {
+            // ① 攤平：整隻像洩了氣，高度塌下、往四周鋪開
+            const k = t / FLAT;
+            const e = k * k;
+            m.walk = 0.15;
+            animateParts(
+              1.32 + e * 0.9,
+              0.62 - e * 0.34,
+              1.18 + e * 0.78,
+              size * (0.05 - e * 0.04),
+              rig.rotation.y + e * 0.25,
+              0.55 - e * 0.2,
+              { scaleX: 1 + e * 0.95, scaleY: 1 - e * 0.5, scaleZ: 1 + e * 0.85, fade: 1 - e * 0.08, pulse: e * 0.3 }
+            );
+          } else if (t < SQUASH) {
+            // ② 擠壓：灘子被無形的力量往中心吸回去，微微離開地面蓄力
+            const k = (t - FLAT) / (SQUASH - FLAT);
+            const shake = Math.sin(m.collapseT * 110) * 0.07 * k;
+            m.walk = 0.45;
+            animateParts(
+              1.5 - k * 0.5,
+              0.56 + k * 0.3,
+              1.32 - k * 0.4,
+              size * (0.05 + k * 0.12) + k * k * 0.12,
+              rig.rotation.y + k * 0.9,
+              0.35 + k * 0.6,
+              {
+                scaleX: 1.7 - k * 0.85 + shake,
+                scaleY: 0.55 + k * 0.62,
+                scaleZ: 1.55 - k * 0.8 - shake,
+                pulse: k * 0.8,
+                fade: 1,
+              }
+            );
+          } else {
+            // ③ 爆開：外殼炸散，碎片與黏液一下子往外噴
+            const k = (t - SQUASH) / (1 - SQUASH);
+            if (!m.deathBurst) {
+              m.deathBurst = true;
+              rig.visible = false;
+              m.pool.mesh.visible = false;
+              m.shadow.visible = false;
+              for (const fragment of m.deathFragments) fragment.visible = true;
+              const px = p.x;
+              const pz = p.z;
+              for (let n = 0; n < 3; n++) {
+                const a = this.rand() * Math.PI * 2;
+                const r = size * (0.4 + this.rand() * 1.1);
+                this.splat(
+                  px + Math.cos(a) * r,
+                  pz + Math.sin(a) * r,
+                  size * (0.5 + this.rand() * 0.7),
+                  n === 0 ? 0x4f8f74 : n === 1 ? 0x3b6f5a : 0x2f5a49
+                );
+              }
+              this.splat(px, pz, size * 1.25, 0x3b6f5a);
+            }
+
+            for (const fragment of m.deathFragments) {
+              const velocity = fragment.userData.velocity;
+              velocity.y -= dt * 5.2;
+              fragment.position.addScaledVector(velocity, dt);
+              if (fragment.position.y < 0.08) {
+                fragment.position.y = 0.08;
+                velocity.set(velocity.x * 0.82, 0, velocity.z * 0.82);
+              }
+              fragment.rotation.x += dt * 6;
+              fragment.rotation.y += dt * 9;
+              fragment.material.opacity = Math.max(0, 1 - k * 0.85);
+            }
+            if (m.deathFlash) {
+              m.deathFlash.visible = true;
+              const flashT = Math.min(1, k * 2.4);
+              m.deathFlash.scale.setScalar(size * (0.7 + flashT * 10.0));
+              m.deathFlash.material.opacity = Math.pow(1 - flashT, 2.1);
+            }
+            if (m.deathRing) {
+              m.deathRing.visible = true;
+              const ringT = Math.min(1, k * 1.4);
+              m.deathRing.scale.setScalar(size * (1.0 + ringT * 10.5));
+              m.deathRing.material.opacity = Math.pow(1 - ringT, 1.25) * 0.9;
+            }
+          }
         } else {
-          // 像被踩扁一樣：高度塌掉、往四周攤開
+          // 像被踩扁一樣：高度塌掉、往四周攤開並淡出
+          m.walk = 0.1;
+          const e = 1 - (1 - t) * (1 - t);
           animateParts(
-            1.35 + t * 1.6,
-            0.60 - t * 0.52,
-            1.15 + t * 1.4,
-            size * 0.42 * (1 - t * 0.8),
-            m.holder.rotation.y,
-            0.45 * (1 - t)
+            1.32 + t * 0.7,
+            0.62 - t * 0.36,
+            1.18 + t * 0.6,
+            size * (0.04 - t * 0.03),
+            rig.rotation.y,
+            0.45 * (1 - t),
+            { scaleX: 1 + t * 1.05, scaleY: Math.max(0.3, 1 - t * 0.66), scaleZ: 1 + t * 0.9, fade: 1 - e }
           );
-          const a = 1 - t * t;
-          m.material.opacity = 0.9 * a;
-          m.coreMat.opacity = 0.55 * a;
-          m.skirtMat.opacity = 0.55 * a;
-          m.baseMat.opacity = 0.18 * a;
-          m.glint.material.opacity = 0.3 * a;
         }
 
-        if (t >= 1) this._remove(i);
+        if (t >= 1) {
+          this._remove(i);
+          continue;
+        }
       }
     }
   }

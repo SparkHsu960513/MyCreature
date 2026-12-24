@@ -39,7 +39,7 @@
         cursor: crosshair;
       }
 
-      /* 左上角那顆太陽的光暈，用 CSS 再補一層，做出晴朗的天光 */
+      /* 左上角太陽的暖光：只留一層薄薄的暖暈，不要再把整張畫面洗白 */
       #sunwash {
         position: fixed;
         inset: 0;
@@ -48,11 +48,101 @@
         mix-blend-mode: screen;
         background:
           radial-gradient(
-            ellipse 62% 52% at 9% -10%,
-            rgba(255, 247, 214, 0.42) 0%,
-            rgba(255, 231, 175, 0.14) 40%,
-            rgba(255, 214, 150, 0) 72%
+            ellipse 52% 44% at 3% -8%,
+            rgba(255, 232, 178, 0.30) 0%,
+            rgba(255, 208, 140, 0.10) 40%,
+            rgba(255, 208, 140, 0) 70%
           );
+      }
+
+      /* 天氣色調疊層：由 js/weather.js 控制顏色與透明度 */
+      #weather-tint {
+        position: fixed;
+        inset: 0;
+        z-index: 2;
+        pointer-events: none;
+        opacity: 0;
+        background: #000;
+      }
+
+      /* 天氣控制面板 */
+      #weather-panel {
+        position: fixed;
+        top: 16px;
+        right: 16px;
+        z-index: 8;
+        width: 196px;
+        border: 1px solid rgba(48, 75, 73, 0.18);
+        border-radius: 14px;
+        background: rgba(245, 249, 241, 0.54);
+        backdrop-filter: blur(10px);
+        color: rgba(37, 57, 57, 0.82);
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        user-select: none;
+        overflow: hidden;
+      }
+
+      #weather-toggle {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        padding: 8px 11px;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+
+      #weather-toggle .wp-title {
+        font-weight: 600;
+      }
+
+      #weather-toggle .wp-current {
+        margin-left: auto;
+        color: rgba(11, 107, 98, 0.82);
+      }
+
+      #weather-toggle .wp-chevron {
+        width: 14px;
+        text-align: center;
+        font-size: 13px;
+        color: rgba(37, 57, 57, 0.55);
+      }
+
+      #weather-panel .wp-body {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 4px;
+        padding: 0 8px 8px;
+      }
+
+      #weather-panel.collapsed .wp-body {
+        display: none;
+      }
+
+      #weather-panel .wp-body button {
+        border: 1px solid rgba(48, 75, 73, 0.14);
+        border-radius: 8px;
+        padding: 5px 6px;
+        background: rgba(255, 255, 255, 0.36);
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+        transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+      }
+
+      #weather-panel .wp-body button:hover {
+        background: rgba(48, 75, 73, 0.08);
+      }
+
+      #weather-panel .wp-body button.active {
+        color: #0b6b62;
+        background: rgba(53, 255, 224, 0.22);
+        border-color: rgba(11, 107, 98, 0.35);
+        font-weight: 600;
       }
 
       /* 漫畫定格：純白底 + 衝擊線疊層（3D 剪影由 renderer 在同一時間繪製） */
@@ -72,6 +162,35 @@
         opacity: 0;
       }
 
+      /* 撲鏡頭事件：黏液暗角與被包覆的邊緣染色（opacity 由 js/ambush.js 控制） */
+      #ambush-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 4;
+        pointer-events: none;
+        opacity: 0;
+        background:
+          radial-gradient(
+            ellipse 64% 58% at 50% 50%,
+            rgba(0, 0, 0, 0) 34%,
+            rgba(2, 10, 10, 0.42) 62%,
+            rgba(1, 6, 7, 0.93) 100%
+          ),
+          radial-gradient(circle at 7% 16%, rgba(12, 88, 77, 0.5) 0, rgba(12, 88, 77, 0) 26%),
+          radial-gradient(circle at 94% 84%, rgba(168, 76, 18, 0.42) 0, rgba(168, 76, 18, 0) 28%),
+          radial-gradient(circle at 88% 12%, rgba(9, 42, 40, 0.55) 0, rgba(9, 42, 40, 0) 22%);
+      }
+
+      #ambush-overlay::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(ellipse 12% 22% at 10% 46%, rgba(0, 0, 0, 0.5) 0, rgba(0, 0, 0, 0) 70%),
+          radial-gradient(ellipse 16% 10% at 52% 96%, rgba(0, 0, 0, 0.55) 0, rgba(0, 0, 0, 0) 72%),
+          radial-gradient(ellipse 14% 12% at 90% 36%, rgba(0, 0, 0, 0.45) 0, rgba(0, 0, 0, 0) 72%);
+      }
+
       /* 四周淡淡的暗角，讓視線集中在中央的生物身上 */
       #vignette {
         position: fixed;
@@ -80,10 +199,10 @@
         pointer-events: none;
         background:
           radial-gradient(
-            ellipse at 50% 56%,
-            rgba(0, 0, 0, 0) 58%,
-            rgba(36, 40, 30, 0.05) 84%,
-            rgba(30, 34, 26, 0.16) 100%
+            ellipse at 50% 54%,
+            rgba(0, 0, 0, 0) 50%,
+            rgba(16, 26, 40, 0.10) 78%,
+            rgba(8, 16, 28, 0.36) 100%
           );
       }
 
@@ -239,6 +358,8 @@
   <body>
     <canvas id="scene"></canvas>
     <div id="sunwash"></div>
+    <div id="weather-tint"></div>
+    <div id="ambush-overlay"></div>
     <div id="vignette"></div>
     <div id="impact-white"></div>
     <canvas id="impact-lines"></canvas>
@@ -250,10 +371,27 @@
     </div>
     <button id="sound-toggle" type="button" aria-pressed="false">聲音：關</button>
 
+    <section id="weather-panel" aria-label="天氣控制">
+      <button id="weather-toggle" type="button" aria-expanded="true" title="收合／展開天氣面板">
+        <span class="wp-title">天氣控制</span>
+        <span id="weather-current" class="wp-current">晴朗</span>
+        <span class="wp-chevron">−</span>
+      </button>
+      <div class="wp-body">
+        <button type="button" data-weather="clear" class="active" aria-pressed="true">晴朗</button>
+        <button type="button" data-weather="overcast" aria-pressed="false">陰天</button>
+        <button type="button" data-weather="rain" aria-pressed="false">螢光橘雨</button>
+        <button type="button" data-weather="storm" aria-pressed="false">雷暴橘雨</button>
+        <button type="button" data-weather="fog" aria-pressed="false">濃霧</button>
+        <button type="button" data-weather="sand" aria-pressed="false">沙塵暴</button>
+      </div>
+    </section>
+
     <nav id="keys" aria-label="行為切換">
       <button type="button" data-action="disassemble" aria-pressed="false"><kbd>1</kbd>解體</button>
       <button type="button" data-action="hibernate" aria-pressed="false"><kbd>2</kbd>冬眠</button>
       <button type="button" data-action="attract" aria-pressed="false"><kbd>3</kbd>誘捕</button>
+      <button type="button" data-action="ambush" aria-pressed="false"><kbd>4</kbd>撲鏡頭</button>
     </nav>
 
     <div id="fade"></div>

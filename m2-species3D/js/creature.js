@@ -1,9 +1,16 @@
 import * as THREE from '../vendor/three.module.js';
 import { Gear } from './gear.js';
 import { HuntRig } from './hunt.js';
+import { ReproduceRig } from './reproduce.js';
 import { createSlimeBody, createSlimePool, createSlimeSkirt, makeRadialTexture } from './slime.js';
 
 const TAU = Math.PI * 2;
+
+// 繁殖儀式三階段長度（秒）：聚合零件 → 注入能量 → 誕生
+const REPRO_GATHER = 1.15;
+const REPRO_CHANNEL = 1.5;
+const REPRO_BIRTH = 0.9;
+const REPRO_TOTAL = REPRO_GATHER + REPRO_CHANNEL + REPRO_BIRTH;
 
 function lerpAngle(a, b, t) {
   let d = ((b - a + Math.PI) % TAU) - Math.PI;
@@ -105,12 +112,15 @@ export class SlimeCreature {
       bursting: false,
       burstFired: false,
       burstT: 0,
+      sleepTimer: 1.4,
     };
     this.dormantPower = 0;
     this.ballPower = 0;
     this.scatterPower = 0;
     this.beaconPower = 0;
     this.ambushPower = 0;
+    // 第四面牆互動（撲鏡頭）：由 js/ambush.js 暫時鎖住移動與其他行為
+    this.ambushLock = false;
     this.scatterOffset = 0;
     this.pendingMove = null;
 
@@ -149,6 +159,8 @@ export class SlimeCreature {
       impactPrey: null,
       domePower: 0,
       beamPower: 0,
+      vortexPower: 0,
+      rippleTimer: 0,
       lastTarget: new THREE.Vector3(),
     };
 
@@ -156,6 +168,8 @@ export class SlimeCreature {
     this.feedScale = 1;
     this.feedTarget = 1;
     this.feedPulse = 0;
+    // 吸引／托拽時整隻往前傾倒的姿態（0 = 平常、越大越前傾）
+    this.huntLean = 0;
     this.huntRig = new HuntRig(scene, glowTexture);
 
     // ── 軀體容器 ────────────────────────────────────────────────────
@@ -167,8 +181,17 @@ export class SlimeCreature {
     this.bodyHolder.position.y = 0.68;
     this.group.add(this.bodyHolder);
 
-    // ── 分裂繁殖 ────────────────────────────────────────────────────
-    this.split = { active: false, t: 0, cooldown: 0, spawned: false };
+    // ── 繁殖儀式（零件聚合 → 注入能量 → 誕生新個體）──────────────────
+    this.split = {
+      active: false,
+      t: 0,
+      elapsed: 0,
+      cooldown: 0,
+      spawned: false,
+      phase: 'none', // 'gather' | 'channel' | 'birth'
+      center: new THREE.Vector3(),
+    };
+    // 舊的分裂光縫，現在改當「集氣時包覆全身的柔光」
     this.splitSeam = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: glowTexture ?? makeRadialTexture(256),
@@ -180,15 +203,17 @@ export class SlimeCreature {
         depthTest: false,
       })
     );
-    this.splitSeam.scale.set(0.10, 2.1, 1);
+    this.splitSeam.scale.set(2.2, 1.6, 1);
     this.splitSeam.position.y = 0.05;
     this.splitSeam.renderOrder = 9;
     this.splitSeam.visible = false;
     this.bodyHolder.add(this.splitSeam);
+    this.reproduceRig = new ReproduceRig(scene, glowTexture);
 
     this.bodyRadius = 1.18;
     this.body = createSlimeBody({ radius: this.bodyRadius });
     this.bodyHolder.add(this.body.mesh);
+    const glowTex = glowTexture ?? makeRadialTexture(256);
 
     // 水母內傘曳尾薄紗：藏進傘帽下緣、無接縫且隨游動往後拖曳
     this.skirt = createSlimeSkirt({ topRadius: 0.82, bottomRadius: 1.52, height: 0.74 });
@@ -196,16 +221,26 @@ export class SlimeCreature {
     this.bodyHolder.add(this.skirt.mesh);
 
     // ── 體內齒輪 ────────────────────────────────────────────────────
+    // 原本四顆齒輪幾乎共平面，正面看很豐富、側面看卻只剩一條線。
+    // 這裡拆成三組不同角度的傳動：正面主輪組、右側 90° 傘齒輪、後方小衛星輪，
+    // 從任何角度看都看得到「有東西在咬合」。
     this.gears = [];
     this.gearRig = new THREE.Group();
     this.gearRig.rotation.set(-0.22, 0.18, 0.08);
     this.bodyHolder.add(this.gearRig);
 
     const gearDefs = [
-      { x: -0.06, y: -0.04, r: 0.46, teeth: 8, spin: 2.4, color: 0x9aa7b4, z: -0.10 },
-      { x: 0.30, y: 0.06, r: 0.33, teeth: 6, spin: -3.1, color: 0xb8c4d0, z: 0.12 },
-      { x: -0.24, y: 0.16, r: 0.25, teeth: 5, spin: 4.2, color: 0xd98a1f, z: 0.16, emissive: 0x3a1c00 },
-      { x: 0.12, y: -0.18, r: 0.20, teeth: 4, spin: -5.4, color: 0xcfd8e3, z: 0.20 },
+      // 正面主輪組（原本的咬合鏈）
+      { x: -0.50, y: -0.08, r: 0.48, teeth: 12, spin: 2.4, color: 0x77828a, z: -0.04 },
+      { x: 0.30, y: -0.08, r: 0.32, teeth: 8, spin: -3.6, color: 0x9ba4a8, z: 0.02 },
+      { x: -0.50, y: 0.68, r: 0.28, teeth: 7, spin: -4.11, color: 0x9a6228, z: 0.04, emissive: 0x241000 },
+      { x: 0.30, y: 0.48, r: 0.24, teeth: 6, spin: 4.8, color: 0x707b80, z: 0.08 },
+      // 右側 90° 傘齒輪：齒面朝側面，和主輪在同一點咬合
+      { x: 0.58, y: 0.16, r: 0.26, teeth: 7, spin: -5.2, color: 0x8d969b, z: 0.0, tilt: [0, Math.PI / 2, 0] },
+      { x: 0.58, y: -0.36, r: 0.17, teeth: 5, spin: 7.4, color: 0xb08a5a, z: 0.02, tilt: [0.35, Math.PI / 2, 0.2], emissive: 0x1e0d00 },
+      // 後方小衛星輪：夾在兩層之間，讓內部看起來有前後縱深
+      { x: -0.12, y: 0.34, r: 0.20, teeth: 6, spin: -6.2, color: 0x6c767c, z: -0.34, tilt: [0.6, -0.5, 0.3] },
+      { x: -0.16, y: -0.42, r: 0.14, teeth: 4, spin: 8.1, color: 0x9c7a50, z: -0.30, tilt: [-0.5, 0.7, -0.2], emissive: 0x160a00 },
     ];
     this.gearDrift = [];
     for (let i = 0; i < gearDefs.length; i++) {
@@ -217,8 +252,13 @@ export class SlimeCreature {
         spin: d.spin,
         emissive: d.emissive ?? 0x000000,
       });
-      gear.mesh.position.set(d.x, d.y, d.z);
-      this.gearRig.add(gear.mesh);
+      // 每顆齒輪有自己的安裝座標系：散射時整顆連同傾角一起飛出去
+      const mount = new THREE.Group();
+      mount.position.set(d.x, d.y, d.z);
+      const tilt = d.tilt ?? [0, 0, 0];
+      mount.rotation.set(tilt[0], tilt[1], tilt[2]);
+      mount.add(gear.mesh);
+      this.gearRig.add(mount);
       this.gears.push(gear);
 
       // 每顆齒輪在體內有自己的漂移軌道：不在固定位置，而是慢慢繞、慢慢翻
@@ -228,12 +268,14 @@ export class SlimeCreature {
         (Math.random() - 0.5) * 2
       ).normalize();
       this.gearDrift.push({
+        mount,
         base: new THREE.Vector3(d.x, d.y, d.z),
+        tilt,
         scatterDir: sd,
         scatterDist: 1.35 + Math.random() * 0.9,
-        ampX: 0.10 + Math.random() * 0.16,
-        ampY: 0.05 + Math.random() * 0.09,
-        ampZ: 0.08 + Math.random() * 0.14,
+        ampX: 0.008,
+        ampY: 0.006,
+        ampZ: 0.004,
         speed: 0.22 + Math.random() * 0.26,
         phase: Math.random() * Math.PI * 2,
         tumbleX: 0.35 + Math.random() * 0.5,
@@ -245,8 +287,164 @@ export class SlimeCreature {
       });
     }
 
+    // 行星式衛星輪：兩顆小齒輪繞著主輪公轉，公轉時自己也自轉，
+    // 讓「咬合」這件事不只在一個平面，而是整圈都看得到互動。
+    this.orbitGears = [];
+    const orbitDefs = [
+      { radius: 0.62, r: 0.13, teeth: 4, orbitSpeed: 0.95, spin: 6.5, color: 0x9fb0b6, tilt: 0.0 },
+      { radius: 0.52, r: 0.10, teeth: 4, orbitSpeed: -1.35, spin: -8.0, color: 0xc0945c, tilt: 0.42 },
+    ];
+    for (const od of orbitDefs) {
+      const gear = new Gear({
+        radius: od.r,
+        teeth: od.teeth,
+        color: od.color,
+        spin: od.spin,
+      });
+      const mount = new THREE.Group();
+      mount.rotation.set(od.tilt, 0, 0);
+      const pivot = new THREE.Group();
+      pivot.add(gear.mesh);
+      mount.add(pivot);
+      this.gearRig.add(mount);
+      this.orbitGears.push({ gear, pivot, angle: Math.random() * Math.PI * 2, radius: od.radius, speed: od.orbitSpeed });
+    }
+
+    // 貫穿前後齒輪組的傳動軸：把「這幾顆齒輪其實在同一根軸上」講清楚。
+    const shaftMat = new THREE.MeshPhysicalMaterial({
+      color: 0x333a3f, metalness: 0.95, roughness: 0.26, clearcoat: 0.5, clearcoatRoughness: 0.2,
+    });
+    const driveShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.82, 8), shaftMat);
+    driveShaft.rotation.x = Math.PI / 2;
+    driveShaft.position.set(-0.16, 0.02, -0.16);
+    this.gearRig.add(driveShaft);
+
+    // ── 機械零件：電路板、電線、天線、線圈 ─────────────────────────
+    this.mechRig = new THREE.Group();
+    this.bodyHolder.add(this.mechRig);
+    this.mechParts = this._buildMech(glowTex);
+
+    // 蒸汽機式傳動採曲柄—連桿—滑塊，清楚呈現旋轉如何變成直線往返。
+    const linkMat = new THREE.MeshStandardMaterial({ color: 0x747b7d, metalness: 0.82, roughness: 0.3 });
+
+    // 蒸汽機式滑塊：偏心輪把旋轉轉成活塞直線往返，長連桿直接連到曲柄銷。
+    this.engineRig = new THREE.Group();
+    this.gearRig.add(this.engineRig);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.115, 0.72, 12, 1, true), linkMat);
+    barrel.rotation.z = Math.PI / 2;
+    barrel.position.set(0.45, 0.88, 0.13);
+    this.engineRig.add(barrel);
+    const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.065, 0.27, 8), linkMat);
+    exhaust.position.set(0.82, 1.16, 0.13);
+    this.engineRig.add(exhaust);
+    this.pistonHead = new THREE.Mesh(new THREE.CylinderGeometry(0.092, 0.092, 0.14, 12), linkMat);
+    this.pistonHead.rotation.z = Math.PI / 2;
+    this.pistonHead.position.set(0.46, 0.88, 0.13);
+    this.engineRig.add(this.pistonHead);
+    this.pistonRod = new THREE.Mesh(new THREE.BoxGeometry(1, 0.045, 0.045), linkMat);
+    this.engineRig.add(this.pistonRod);
+    this.crankPin = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 8), linkMat);
+    this.engineRig.add(this.crankPin);
+
+    // 中央機械器官：陀螺護環＋三支同步活塞＋發光傳動管。
+    // 護環負責「穩定核心」，活塞把齒輪的旋轉拆成三種不同節奏，讓內部不只是一排齒輪。
+    const innerMetal = new THREE.MeshPhysicalMaterial({
+      color: 0x65747b,
+      metalness: 0.92,
+      roughness: 0.25,
+      clearcoat: 0.6,
+      clearcoatRoughness: 0.18,
+    });
+    const innerGlow = new THREE.MeshStandardMaterial({
+      color: 0x1a5754,
+      emissive: 0x23d9c1,
+      emissiveIntensity: 1.2,
+      metalness: 0.55,
+      roughness: 0.3,
+    });
+    this.innerMechanics = {
+      rig: new THREE.Group(),
+      rings: [],
+      pistons: [],
+      rods: [],
+      conduits: [],
+    };
+    this.gearRig.add(this.innerMechanics.rig);
+
+    const cageDefs = [
+      { tilt: [0.15, 0.0, 0.0], color: 0x2ce3cb },
+      { tilt: [0.0, 0.55, 0.35], color: 0xffa64e },
+      { tilt: [0.65, 0.0, -0.2], color: 0x70eaff },
+    ];
+    for (const c of cageDefs) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.43, 0.018, 6, 32), innerMetal.clone());
+      ring.rotation.set(c.tilt[0], c.tilt[1], c.tilt[2]);
+      ring.material.emissive.setHex(c.color);
+      ring.material.emissiveIntensity = 0.45;
+      this.innerMechanics.rig.add(ring);
+      this.innerMechanics.rings.push(ring);
+    }
+    const rotor = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.17, 16), innerGlow);
+    rotor.rotation.x = Math.PI / 2;
+    rotor.position.set(0.0, 0.05, 0.06);
+    this.innerMechanics.rig.add(rotor);
+    this.innerMechanics.rotor = rotor;
+
+    const pistonDefs = [
+      { x: -0.46, z: -0.18, phase: 0.0, color: 0x30ffe0 },
+      { x: 0.02, z: -0.26, phase: 2.1, color: 0xffad59 },
+      { x: 0.48, z: -0.12, phase: 4.2, color: 0x72eaff },
+    ];
+    for (const p of pistonDefs) {
+      const barrelMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 0.46, 10, 1, true), innerMetal);
+      barrelMesh.position.set(p.x, -0.12, p.z);
+      this.innerMechanics.rig.add(barrelMesh);
+      const head = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.07, 10), innerGlow.clone());
+      head.rotation.x = Math.PI / 2;
+      head.position.set(p.x, 0.08, p.z);
+      head.material.emissive.setHex(p.color);
+      this.innerMechanics.rig.add(head);
+      const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.42, 7), innerMetal);
+      this.innerMechanics.rig.add(rod);
+      this.innerMechanics.pistons.push({ barrel: barrelMesh, head, phase: p.phase, baseY: 0.08 });
+      this.innerMechanics.rods.push(rod);
+    }
+
+    // 三條不同顏色的能量管把中央轉子接到外圍機械，讓視線能追到「能量從哪裡流出去」。
+    const conduitColors = [0x24f4d0, 0xffa34e, 0x67dcff];
+    for (let i = 0; i < 3; i++) {
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, 0.05, 0.06),
+        new THREE.Vector3((i - 1) * 0.22, 0.28, 0.02),
+        new THREE.Vector3((i - 1) * 0.55, 0.52, 0.08),
+      ]);
+      const conduitMat = new THREE.MeshStandardMaterial({
+        color: conduitColors[i], emissive: conduitColors[i], emissiveIntensity: 0.8,
+        metalness: 0.45, roughness: 0.28,
+      });
+      const conduit = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.014, 5, false), conduitMat);
+      this.innerMechanics.rig.add(conduit);
+      this.innerMechanics.conduits.push(conduit);
+    }
+
+    // 廢蒸汽在軀體外緣冷凝成短命白灰色氣團；冬眠、解體時停止排氣。
+    this.engineSmoke = [];
+    this.steamTimer = 0.25;
+    for (let i = 0; i < 14; i++) {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex,
+        color: 0xb8b6ad,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }));
+      sprite.visible = false;
+      sprite.renderOrder = 7;
+      this.bodyHolder.add(sprite);
+      this.engineSmoke.push({ sprite, velocity: new THREE.Vector3(), life: 1, duration: 1, baseScale: 0.2 });
+    }
+
     // ── 螢光腺體 + 內部光源 ─────────────────────────────────────────
-    const glowTex = glowTexture ?? makeRadialTexture(256);
     this.glands = [];
     const glandDefs = [
       { x: 0.34, y: 0.12, z: 0.26, color: 0x25ffd8, light: 0x2affd5, size: 1.5 },
@@ -519,6 +717,395 @@ export class SlimeCreature {
     }
     this._legDown = new THREE.Vector3(0, -1, 0);
 
+    // ── 電力封存巢：休眠時合上的三道護環與頂部訊號針 ───────────────
+    // 這些零件不是新的身體器官，而是把六支根腳、核心和地下電網連成一個休眠模式。
+    this.hibernateRig = new THREE.Group();
+    this.bodyHolder.add(this.hibernateRig);
+    this.hibernateBands = [];
+    const bandColors = [0x25d9c2, 0xff9a42, 0x58cfff];
+    for (let i = 0; i < 3; i++) {
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(0.82 + i * 0.07, 0.018, 6, 36),
+        new THREE.MeshStandardMaterial({
+          color: bandColors[i],
+          emissive: bandColors[i],
+          emissiveIntensity: 0.4,
+          metalness: 0.78,
+          roughness: 0.28,
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+        })
+      );
+      band.rotation.x = Math.PI / 2;
+      band.position.y = -0.16 + i * 0.34;
+      band.renderOrder = 5;
+      this.hibernateRig.add(band);
+      this.hibernateBands.push(band);
+    }
+    const signalMat = new THREE.MeshStandardMaterial({
+      color: 0x23383b,
+      emissive: 0x26e5cd,
+      emissiveIntensity: 0.75,
+      metalness: 0.8,
+      roughness: 0.25,
+    });
+    this.hibernateNeedle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.07, 0.62, 8),
+      signalMat
+    );
+    this.hibernateNeedle.position.set(0, 0.72, -0.02);
+    this.hibernateRig.add(this.hibernateNeedle);
+    this.hibernateTip = new THREE.Mesh(
+      new THREE.SphereGeometry(0.065, 10, 8),
+      new THREE.MeshBasicMaterial({
+        color: 0x8ffff0,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.hibernateTip.position.set(0, 1.05, -0.02);
+    this.hibernateRig.add(this.hibernateTip);
+    this.hibernateRig.visible = false;
+
+    // 大型休眠舞台：地下電網啟動時，護環會放大成軌道式能量場。
+    this.hibernateField = new THREE.Group();
+    this.group.add(this.hibernateField);
+    this.hibernateField.visible = false;
+    this.hibernateOrbitRings = [];
+    const orbitColors = [0x39ffe0, 0xffa24f, 0x79dfff];
+    for (let i = 0; i < 3; i++) {
+      const orbit = new THREE.Mesh(
+        new THREE.TorusGeometry(1.55 + i * 0.42, 0.026, 6, 64),
+        new THREE.MeshBasicMaterial({
+          color: orbitColors[i],
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      orbit.rotation.set(i * 0.52, i * 0.76, i * 0.24);
+      orbit.renderOrder = 8;
+      this.hibernateField.add(orbit);
+      this.hibernateOrbitRings.push(orbit);
+    }
+
+    // 半透明穹頂不是罩住本體，而是把休眠訊號投射到周圍空間。
+    this.hibernateDome = new THREE.Mesh(
+      new THREE.SphereGeometry(2.25, 24, 16),
+      new THREE.MeshBasicMaterial({
+        color: 0x4de8d1,
+        wireframe: true,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.hibernateDome.scale.set(1, 0.72, 1);
+    this.hibernateDome.renderOrder = 7;
+    this.hibernateField.add(this.hibernateDome);
+
+    // 六根能量柱沿著錨腳升起，讓「插入地下電網」從遠景也讀得出來。
+    this.hibernatePylons = [];
+    for (let i = 0; i < 6; i++) {
+      const pylon = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, -1, 0),
+          new THREE.Vector3(0, 0.18, 0),
+        ]),
+        new THREE.LineBasicMaterial({
+          color: i % 2 ? 0xffa24f : 0x39ffe0,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      pylon.renderOrder = 8;
+      this.hibernateField.add(pylon);
+      this.hibernatePylons.push(pylon);
+    }
+
+    this.hibernatePulse = { active: false, t: 1, duration: 1.35 };
+    this.hibernatePulseRings = [];
+    for (let i = 0; i < 3; i++) {
+      const pulseRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.84, 0.91, 72),
+        new THREE.MeshBasicMaterial({
+          color: i === 1 ? 0xffb35c : 0x39ffe0,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+      pulseRing.rotation.x = -Math.PI / 2;
+      pulseRing.position.y = 0.045;
+      pulseRing.visible = false;
+      pulseRing.renderOrder = 9;
+      this.group.add(pulseRing);
+      this.hibernatePulseRings.push(pulseRing);
+    }
+
+    // ── 磁流體休眠丘：休眠時沉回地下，只留一團向外刺出的黑色磁流體 ──
+    // 像磁鐵水（ferrofluid）遇到強磁場：球丘與尖峰是一整片黑亮液體，
+    // 隨著呼吸一波一波往外伸長、收縮，而不是一塊金屬水溝蓋。
+    this.hibernateBurrow = new THREE.Group();
+    this.group.add(this.hibernateBurrow);
+    this.hibernateBurrow.visible = false;
+    this._cableUp = new THREE.Vector3(0, 1, 0);
+
+    // 磁流體材質：近黑、強 clearcoat 與環境反射；尖峰才會有濕亮金屬光。
+    const ferroMat = new THREE.MeshPhysicalMaterial({
+      color: 0x030405,
+      roughness: 0.16,
+      metalness: 0.22,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.04,
+      envMap: this.scene?.environment ?? null,
+      envMapIntensity: 1.35,
+      emissive: 0x052420,
+      emissiveIntensity: 0.2,
+      transparent: true,
+      opacity: 0,
+    });
+    this.hibernateFerroMat = ferroMat;
+
+    // 主丘：下半被地面切掉的橢圓球丘，表面就是磁流體的液面。
+    const burrowDomeGeo = new THREE.SphereGeometry(1.30, 56, 28, 0, Math.PI * 2, 0, Math.PI * 0.60);
+    this.hibernateBurrowDome = new THREE.Mesh(burrowDomeGeo, ferroMat);
+    this.hibernateBurrowDome.scale.set(1, 0.43, 1);
+    this.hibernateBurrowDome.position.y = 0.012;
+    this.hibernateBurrowDome.renderOrder = 6;
+    this.hibernateBurrow.add(this.hibernateBurrowDome);
+
+    // 貼在地上的薄磁液攤：不規則邊緣，讓丘體像液體攤開而不是硬邊底座。
+    const puddleGeo = new THREE.CircleGeometry(1.72, 56);
+    {
+      const p = puddleGeo.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const x = p.getX(i);
+        const y = p.getY(i);
+        const r = Math.hypot(x, y);
+        if (r < 0.01) continue;
+        const a = Math.atan2(y, x);
+        const wobble =
+          1 +
+          0.07 * Math.sin(a * 5 + 1.3) +
+          0.045 * Math.sin(a * 9 - 0.6) +
+          0.03 * Math.sin(a * 13 + 2.2);
+        p.setXY(i, x * wobble, y * wobble);
+      }
+      puddleGeo.computeVertexNormals();
+    }
+    // 薄磁液灘用比較不反光的版本，避免整片像鏡子一樣映成亮藍色。
+    const puddleMat = new THREE.MeshPhysicalMaterial({
+      color: 0x030405,
+      roughness: 0.28,
+      metalness: 0.1,
+      clearcoat: 0.85,
+      clearcoatRoughness: 0.16,
+      envMap: this.scene?.environment ?? null,
+      envMapIntensity: 0.55,
+      transparent: true,
+      opacity: 0,
+    });
+    this.hibernatePuddleMat = puddleMat;
+    this.hibernateBurrowPuddle = new THREE.Mesh(puddleGeo, puddleMat);
+    this.hibernateBurrowPuddle.rotation.x = -Math.PI / 2;
+    this.hibernateBurrowPuddle.position.y = 0.022;
+    this.hibernateBurrowPuddle.renderOrder = 6;
+    this.hibernateBurrow.add(this.hibernateBurrowPuddle);
+
+    // 尖錐幾何：底部寬、中段內收、頂端尖，像磁流體在磁場下的尖峰。
+    {
+      const pts = [
+        new THREE.Vector2(0.001, 0.0),
+        new THREE.Vector2(0.22, 0.0),
+        new THREE.Vector2(0.20, 0.05),
+        new THREE.Vector2(0.145, 0.16),
+        new THREE.Vector2(0.085, 0.38),
+        new THREE.Vector2(0.040, 0.64),
+        new THREE.Vector2(0.014, 0.86),
+        new THREE.Vector2(0.0, 1.0),
+      ];
+      const spikeGeo = new THREE.LatheGeometry(pts, 10);
+      const count = 132;
+      const spikes = new THREE.InstancedMesh(spikeGeo, ferroMat, count);
+      spikes.frustumCulled = false;
+      spikes.renderOrder = 6;
+      this.hibernateBurrow.add(spikes);
+      this.hibernateBurrowSpikes = spikes;
+
+      const RX = 1.30;
+      const RY = 1.30 * 0.43;
+      const RZ = 1.30;
+      const cosMax = Math.cos(Math.PI * 0.56);
+      const up = new THREE.Vector3(0, 1, 0);
+      const data = [];
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < count; i++) {
+        // 黃金角均勻分佈在丘面（含側面），尖端朝外像整團磁流體在刺。
+        const u = (i + 0.5) / count;
+        const cosT = 1 - u * (1 - cosMax);
+        const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+        const phi = i * 2.39996323 + (Math.random() - 0.5) * 0.22;
+        const sp = Math.sin(phi);
+        const cp = Math.cos(phi);
+        const px = RX * sinT * cp;
+        const pz = RZ * sinT * sp;
+        const py = RY * cosT;
+        // 橢球表面法線
+        const normal = new THREE.Vector3(px / (RX * RX), py / (RY * RY), pz / (RZ * RZ)).normalize();
+        // 側面尖峰稍微往斜上方抬，避免貼地伸太長
+        normal.y += 0.16;
+        normal.normalize();
+        const quat = new THREE.Quaternion().setFromUnitVectors(up, normal);
+        const pos = new THREE.Vector3(px, py + 0.012, pz).addScaledVector(normal, -0.075);
+        const rim = THREE.MathUtils.smoothstep(cosT, 0.02, 0.45);
+        const height = (0.42 + 0.42 * rim) * (0.78 + Math.random() * 0.42);
+        const rad = (0.72 + Math.random() * 0.38) * (0.86 + 0.22 * rim);
+        const ring = Math.acos(THREE.MathUtils.clamp(cosT, -1, 1)) / (Math.PI * 0.56);
+        const s = {
+          pos,
+          quat,
+          height,
+          rad,
+          ring,
+          phase: Math.random() * Math.PI * 2,
+          rate: 0.85 + Math.random() * 0.5,
+        };
+        data.push(s);
+        dummy.position.copy(pos);
+        dummy.quaternion.copy(quat);
+        dummy.scale.set(rad, height * 0.5, rad);
+        dummy.updateMatrix();
+        spikes.setMatrixAt(i, dummy.matrix);
+      }
+      spikes.instanceMatrix.needsUpdate = true;
+      this.hibernateBurrowSpikeData = data;
+      this._ferroDummy = new THREE.Object3D();
+    }
+
+    // 底部磁力微光：一圈很淡的青色光暈，讓黑亮尖峰在暖沙地上有輪廓。
+    this.hibernateBurrowGlow = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.4, 4.4),
+      new THREE.MeshBasicMaterial({
+        map: glowTex,
+        color: 0x35ffe0,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.hibernateBurrowGlow.rotation.x = -Math.PI / 2;
+    this.hibernateBurrowGlow.position.y = 0.02;
+    this.hibernateBurrowGlow.renderOrder = 4;
+    this.hibernateBurrow.add(this.hibernateBurrowGlow);
+
+    // 地面接縫：一圈柔邊陰影，讓磁流體灘「壓」在土上。
+    const dirtMat = new THREE.MeshBasicMaterial({
+      map: glowTex,
+      color: 0x2b2318,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    this.hibernateBurrowDirtMat = dirtMat;
+    this.hibernateBurrowDirt = new THREE.Mesh(new THREE.PlaneGeometry(4.4, 4.4), dirtMat);
+    this.hibernateBurrowDirt.rotation.x = -Math.PI / 2;
+    this.hibernateBurrowDirt.position.y = 0.014;
+    this.hibernateBurrowDirt.renderOrder = 3;
+    this.hibernateBurrow.add(this.hibernateBurrowDirt);
+
+    // 基座周圍的土塊與碎石：把磁流體灘和地面接起來。
+    const dirtRockMat = new THREE.MeshStandardMaterial({
+      color: 0x5a4f3e,
+      roughness: 0.98,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0,
+    });
+    this.hibernateBurrowRockMat = dirtRockMat;
+    this.hibernateBurrowRocks = [];
+    const rockAngles = [0.10, 0.85, 1.55, 2.25, 2.95, 3.65, 4.35, 5.05, 5.70];
+    for (let i = 0; i < rockAngles.length; i++) {
+      const a = rockAngles[i] + (Math.random() - 0.5) * 0.18;
+      const rr = 1.92 + Math.random() * 0.28;
+      const size = 0.07 + Math.random() * 0.12;
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(size, 0), dirtRockMat);
+      rock.position.set(Math.cos(a) * rr, size * 0.22, Math.sin(a) * rr);
+      rock.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+      rock.scale.set(1 + Math.random() * 0.7, 0.32 + Math.random() * 0.18, 1 + Math.random() * 0.6);
+      this.hibernateBurrow.add(rock);
+      this.hibernateBurrowRocks.push(rock);
+    }
+
+    // 地面一圈發光基座：標出「這裡是磁場把牠吸回地下的地方」。
+    this.hibernateBurrowRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.78, 0.017, 5, 72),
+      new THREE.MeshBasicMaterial({
+        color: 0x3fd8c2,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    this.hibernateBurrowRing.rotation.x = Math.PI / 2;
+    this.hibernateBurrowRing.position.y = 0.035;
+    this.hibernateBurrowRing.renderOrder = 9;
+    this.hibernateBurrow.add(this.hibernateBurrowRing);
+
+    // 地面電纜：五條從外圍往磁流體灘匯流，像把牠接回電磁線圈。
+    this.hibernateBurrowCables = [];
+    this.hibernateBurrowCableMat = new THREE.MeshStandardMaterial({
+      color: 0x1b2f2d,
+      emissive: 0x1a6a5c,
+      emissiveIntensity: 0.55,
+      metalness: 0.7,
+      roughness: 0.45,
+      transparent: true,
+      opacity: 0,
+    });
+    const burrowCableGeo = new THREE.CylinderGeometry(0.016, 0.016, 1, 5);
+    for (let i = 0; i < 5; i++) {
+      const cable = new THREE.Mesh(burrowCableGeo, this.hibernateBurrowCableMat);
+      cable.renderOrder = 8;
+      this.hibernateBurrow.add(cable);
+      this.hibernateBurrowCables.push(cable);
+    }
+
+    // 排氣用的蒸氣／孢子池：休眠時從尖峰縫隙慢慢吐出來。
+    this.hibernatePuffs = [];
+    for (let i = 0; i < 16; i++) {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex,
+        color: 0xcfe8df,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }));
+      sprite.visible = false;
+      sprite.renderOrder = 8;
+      this.hibernateBurrow.add(sprite);
+      this.hibernatePuffs.push({
+        sprite,
+        velocity: new THREE.Vector3(),
+        life: 1,
+        duration: 1,
+        baseScale: 0.3,
+      });
+    }
+    this.hibernateEmitTimer = 0.6;
+
     // ── 地上的黏液灘 + 接觸陰影 ────────────────────────────────────
     this.pool = createSlimePool({ radius: 3.6 });
     this.pool.mesh.position.set(this.pos.x, 0.012, this.pos.z);
@@ -528,23 +1115,184 @@ export class SlimeCreature {
       new THREE.PlaneGeometry(1, 1),
       new THREE.MeshBasicMaterial({
         map: glowTex,
-        color: 0x000000,
+        color: 0x050a12,
         transparent: true,
-        opacity: 0.45,
+        opacity: 0.52,
         depthWrite: false,
       })
     );
     this.shadow.rotation.x = -Math.PI / 2;
     this.shadow.position.set(this.pos.x, 0.008, this.pos.z);
-    this.shadow.scale.setScalar(8.2);
+    this.shadow.scale.setScalar(4.6);
     this.shadow.renderOrder = 1;
     scene.add(this.shadow);
   }
 
   /**
-   * 使用者點擊或拖曳地面：把目標換過去。
-   * 只有「從待機初次被叫醒」時會做一個極短的蓄力反應，拖曳過程不再重設煞車，保持游動流暢。
+   * 體內機械零件：電路板、電線、天線與線圈。
+   * 全部塞在膠質軀體裡，靠半透明外膜透出來；不新增外部資產，電路板紋理
+   * 也是用 Canvas 即時畫的（暗綠板、青色走線、金色焊墊）。
    */
+  _buildMech(glowTex) {
+    const group = this.mechRig;
+
+    // ── 電路板 ────────────────────────────────────────────────────
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#0a2220';
+    ctx.fillRect(0, 0, 256, 256);
+    // 走線：直角 + 45° 折線，像真的 PCB
+    const traceColors = ['#38ffe6', '#1fb9a8', '#2a6f68'];
+    for (let i = 0; i < 26; i++) {
+      ctx.strokeStyle = traceColors[i % traceColors.length];
+      ctx.lineWidth = 1 + (i % 3) * 0.6;
+      ctx.globalAlpha = 0.55 + (i % 4) * 0.1;
+      let x = 8 + Math.random() * 240;
+      let y = 8 + Math.random() * 240;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      const steps = 2 + Math.floor(Math.random() * 3);
+      for (let s = 0; s < steps; s++) {
+        if (Math.random() < 0.5) x += (Math.random() - 0.5) * 90;
+        else y += (Math.random() - 0.5) * 90;
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    // 焊墊
+    ctx.globalAlpha = 1;
+    for (let i = 0; i < 34; i++) {
+      ctx.fillStyle = i % 4 === 0 ? '#ffcf6a' : '#79ffe9';
+      const s = i % 4 === 0 ? 5 : 3;
+      ctx.fillRect(Math.random() * 250, Math.random() * 250, s, s);
+    }
+    // 中央晶片
+    ctx.fillStyle = '#16202a';
+    ctx.fillRect(92, 88, 72, 72);
+    ctx.strokeStyle = '#c8b06a';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(96, 92, 64, 64);
+    const circuitTex = new THREE.CanvasTexture(canvas);
+    circuitTex.colorSpace = THREE.SRGBColorSpace;
+
+    const pcbMat = new THREE.MeshStandardMaterial({
+      map: circuitTex,
+      emissive: 0xffffff,
+      emissiveMap: circuitTex,
+      emissiveIntensity: 0.85,
+      roughness: 0.5,
+      metalness: 0.35,
+    });
+    const pcb = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.5, 0.035), pcbMat);
+    pcb.position.set(-0.02, -0.34, 0.34);
+    pcb.rotation.set(-0.28, 0.1, 0.06);
+    group.add(pcb);
+
+    // 板上的元件
+    const chipMat = new THREE.MeshStandardMaterial({ color: 0x0d1418, roughness: 0.6, metalness: 0.4 });
+    for (const [cx, cy, w, h] of [[-0.18, -0.46, 0.14, 0.1], [0.18, -0.3, 0.1, 0.16], [0.06, -0.2, 0.08, 0.08]]) {
+      const chip = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.03), chipMat);
+      chip.position.set(cx, cy, 0.37);
+      group.add(chip);
+    }
+
+    // ── 天線 ──────────────────────────────────────────────────────
+    const antennae = [];
+    const rodGeo = new THREE.CylinderGeometry(0.007, 0.013, 1, 5);
+    rodGeo.translate(0, 0.5, 0);
+    const rodMat = new THREE.MeshStandardMaterial({
+      color: 0x2b3338,
+      metalness: 0.9,
+      roughness: 0.3,
+      emissive: 0x0d4b43,
+      emissiveIntensity: 0.5,
+    });
+    const tipMat = new THREE.MeshBasicMaterial({
+      color: 0x9dfff2,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const antennaDefs = [
+      { x: -0.26, z: -0.12, y: 0.58, len: 0.92, tilt: -0.34, phase: 0.0, color: 0x9dfff2, light: 0x35ffe0 },
+      { x: 0.12, z: -0.3, y: 0.66, len: 0.66, tilt: 0.22, phase: 2.1, color: 0xffcf7a, light: 0xff9540 },
+      { x: 0.34, z: 0.06, y: 0.5, len: 0.5, tilt: 0.42, phase: 4.2, color: 0x9dfff2, light: 0x35ffe0 },
+    ];
+    for (const ad of antennaDefs) {
+      const mount = new THREE.Group();
+      mount.position.set(ad.x, ad.y, ad.z);
+      mount.rotation.set(ad.tilt, 0, ad.tilt * 0.4);
+      const rod = new THREE.Mesh(rodGeo, rodMat);
+      rod.scale.y = ad.len;
+      mount.add(rod);
+      const tip = new THREE.Mesh(new THREE.SphereGeometry(0.026, 8, 6), tipMat.clone());
+      tip.material.color.setHex(ad.color);
+      tip.position.y = ad.len;
+      mount.add(tip);
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTex,
+        color: ad.light,
+        transparent: true,
+        opacity: 0.5,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+      }));
+      halo.position.y = ad.len;
+      halo.scale.setScalar(0.22);
+      mount.add(halo);
+      group.add(mount);
+      antennae.push({ mount, tip, halo, baseTilt: ad.tilt, phase: ad.phase, len: ad.len });
+    }
+
+    // ── 電線：從板子拉到天線基部 ──────────────────────────────────
+    const wireMat = new THREE.MeshStandardMaterial({
+      color: 0x11181c,
+      metalness: 0.3,
+      roughness: 0.5,
+      emissive: 0x0a4a42,
+      emissiveIntensity: 0.85,
+    });
+    const wires = [];
+    const wireRoutes = [
+      [[-0.2, -0.5, 0.36], [-0.46, -0.2, 0.3], [-0.34, 0.24, 0.12], [-0.26, 0.56, -0.12]],
+      [[0.16, -0.44, 0.36], [0.34, -0.1, 0.4], [0.26, 0.3, 0.2], [0.13, 0.64, -0.3]],
+    ];
+    for (const route of wireRoutes) {
+      const curve = new THREE.CatmullRomCurve3(route.map((p) => new THREE.Vector3(...p)));
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 18, 0.012, 4, false), wireMat);
+      group.add(tube);
+      wires.push(tube);
+    }
+
+    // ── 線圈與散熱管 ──────────────────────────────────────────────
+    const coilMat = new THREE.MeshStandardMaterial({
+      color: 0x8a5a26,
+      emissive: 0x5a2400,
+      emissiveIntensity: 0.9,
+      metalness: 0.85,
+      roughness: 0.35,
+    });
+    const coilCore = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.035, 0.035, 0.34, 8),
+      new THREE.MeshStandardMaterial({ color: 0x2b3236, metalness: 0.9, roughness: 0.3 })
+    );
+    coilCore.position.set(0.52, -0.3, -0.2);
+    coilCore.rotation.z = 0.24;
+    group.add(coilCore);
+    for (let i = 0; i < 5; i++) {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.062, 0.012, 5, 12), coilMat);
+      ring.position.set(0.52, -0.42 + i * 0.062, -0.2);
+      ring.rotation.set(Math.PI / 2, 0, 0.24);
+      group.add(ring);
+    }
+
+    return { pcbMat, antennae, wires, coilMat, rodMat };
+  }
+
+
   setDestination(x, z, { isDrag = false } = {}) {
     // 解體狀態下先快速重組，再走到玩家點的位置（不會瞬間把零件收回去）
     if (this.idleAction.type === 'disassemble') {
@@ -593,27 +1341,58 @@ export class SlimeCreature {
     return raycaster.intersectObjects([this.body.mesh, this.skirt.mesh], false).length > 0;
   }
 
-  /** 被點到：從中間拉長、裂開，掉出一隻新的小個體 */
-  split() {
+  /**
+   * 被點到：開始繁殖儀式——
+   *   ① 吸引四周的金屬零件從四面八方匯聚 → ② 像法師一樣把能量注入零件球 → ③ 誕生新個體。
+   * 對外仍保留 triggerSplit 這個名字（原本的分裂入口）。
+   */
+  triggerSplit() {
+    if (this.ambushLock) return false;
     if (this.split.active || this.split.cooldown > 0) return false;
 
     this._abortHunt();
     this._abortIdleAction();
+
+    // 儀式中心放在生物右後方偏上的地面（世界座標 +x、-z）：
+    // 鏡頭固定從 +z 往 -z 看，這樣零件匯聚點會落在主生物右上方、畫面中央附近，
+    // 不會因為生物剛好面向鏡頭而跑到畫面最下緣被按鈕擋住。
+    const cx = THREE.MathUtils.clamp(this.pos.x + 1.7, -18.8, 18.8);
+    const cz = THREE.MathUtils.clamp(this.pos.z - 1.35, -18.6, 2.2);
+
     this.split.active = true;
     this.split.t = 0;
+    this.split.elapsed = 0;
     this.split.spawned = false;
-    this.split.cooldown = 4.5;
+    this.split.phase = 'gather';
+    this.split.cooldown = REPRO_TOTAL + 2.6;
+    this.split.center.set(cx, 0, cz);
 
     this.userTarget = null;
+    this.target.set(cx, 0, cz); // 讓身體自然轉向法陣中心
     this.vel.multiplyScalar(0.12);
     this.state = 'idle';
     this.idleTimer = 1.0;
 
-    this.landSquash = 1.1;
-    this.wobble = 1.2;
-    this.discharge(1.6);
-    this.sound?.split();
+    this.landSquash = 0.9;
+    this.wobble = 1.0;
+    this.reproduceRig.begin(this.split.center);
+    this.sound?.reproduce('start');
     return true;
+  }
+
+  /** 把一根單位長度的圓柱拉成 from→to 的纜線。 */
+  _stretchCable(cable, from, to) {
+    this._tmpV3.subVectors(to, from);
+    const len = this._tmpV3.length();
+    if (len < 1e-4) {
+      cable.visible = false;
+      return;
+    }
+    cable.visible = true;
+    this._tmpV3.multiplyScalar(1 / len);
+    cable.position.copy(from).addScaledVector(this._tmpV3, len * 0.5);
+    cable.quaternion.setFromUnitVectors(this._cableUp, this._tmpV3);
+    cable.scale.set(1, len, 1);
   }
 
   _abortHunt() {
@@ -625,12 +1404,14 @@ export class SlimeCreature {
     this.hunt.cooldown = Math.max(this.hunt.cooldown, 3.5);
     this.hunt.domePower = 0;
     this.hunt.beamPower = 0;
+    this.hunt.vortexPower = 0;
     this.huntRig.hideAll();
     this.idleTimer = 0.8;
   }
 
   /** 主動啟動某種待機特殊行為（按鍵 1/2/3 切換；同一個行為再按一次即離場） */
   startIdleAction(type) {
+    if (this.ambushLock) return false;
     if (this.split.active) return false;
     const a = this.idleAction;
 
@@ -669,6 +1450,7 @@ export class SlimeCreature {
       a.bursting = false;
       a.burstFired = false;
       a.burstT = 0;
+      a.sleepTimer = 1.4;
       this.beaconPower = 0;
       this.waveShape = 0;
       this.sound?.disassemble('windup');
@@ -761,6 +1543,7 @@ export class SlimeCreature {
     a.burstT = 0;
     this.waveShape = 0;
     if (type === 'hibernate') {
+      a.sleepTimer = 1.4;
       this.sound?.hibernate('enter');
     } else if (type === 'attract') {
       // 發波吸引：等開場「縮球→綻放」完成後再開始第一組波
@@ -780,6 +1563,8 @@ export class SlimeCreature {
     a.mode = 'none';
     a.after = null;
     a.t = 0;
+    this.hibernatePulse.active = false;
+    for (const ring of this.hibernatePulseRings) ring.visible = false;
     for (const s of this.shards) s.mesh.visible = false;
     a.cooldown = Math.max(a.cooldown, 3.5);
   }
@@ -787,7 +1572,7 @@ export class SlimeCreature {
   /**
    * 待機特殊行為狀態機：
    *   1. disassemble：解體四散落地 → 維持散落（狀態切換）→ 再按一次才重組
-   *   2. hibernate：長出根腳插地 → 把自己撐高 → 硬化暗沉休眠 → 甦醒收腳
+   *   2. hibernate：收縮硬化 → 根腳錨定 → 樹幹向天空生長並築巢 → 地面脈衝 → 解除築巢甦醒
    *   3. attract：重組身體 → 打出地面共振波 → 吸引周遭小生物靠近
    */
   _updateIdleAction(dt, time, busy) {
@@ -923,7 +1708,7 @@ export class SlimeCreature {
       this.beaconPower *= Math.exp(-dt * 6);
       this.ambushPower *= Math.exp(-dt * 6);
 
-      // 根腳先伸出去插地，再把身體推高；進入 hold 後就維持到再按一次 2。
+      // 根腳先伸出去插地、樹幹向天空生長築巢；進入 hold 後維持休眠巢，直到再按一次 2。
       if (a.mode === 'enter') {
         const p = Math.min(1, t / 1.45);
         const from = a.enterFrom ?? 0;
@@ -935,6 +1720,16 @@ export class SlimeCreature {
         }
       } else if (a.mode === 'hold') {
         this.dormantPower = 1;
+        // 休眠不是死亡：護環穩定核心，訊號針每隔一段時間向地面送出低頻脈衝。
+        a.sleepTimer -= dt;
+        if (a.sleepTimer <= 0) {
+          a.sleepTimer = 3.0 + Math.random() * 1.4;
+          this.hibernatePulse.active = true;
+          this.hibernatePulse.t = 0;
+          this.ripples?.spawn(this.pos, 0x2bbfb1);
+          this.sparks?.burst(this._tmpV1.set(this.pos.x, 0.55, this.pos.z), 0x2bbfb1, 12);
+          this.discharge(0.32);
+        }
       } else if (a.mode === 'exit') {
         const p = Math.min(1, t / 1.45);
         const from = a.exitFrom ?? 1;
@@ -1103,13 +1898,14 @@ export class SlimeCreature {
     if (h.impactPrey) {
       const p = h.impactPrey.holder.position;
       const burstPos = new THREE.Vector3(p.x, 0.45, p.z);
-      // 爆炸感再加強：多色火花與漣漪
-      this.sparks?.burst(burstPos, 0xffffff, 36);
-      this.sparks?.burst(burstPos, 0x66fff0, 26);
-      this.sparks?.burst(burstPos, 0xffc36a, 16);
-      this.sparks?.burst(burstPos, 0x111111, 18);
+      // 爆炸感再加強：多色火花、體積更大的塵團與兩層漣漪
+      this.sparks?.burst(burstPos, 0xffffff, 52);
+      this.sparks?.burst(burstPos, 0x66fff0, 38);
+      this.sparks?.burst(burstPos, 0xffc36a, 26);
+      this.sparks?.burst(burstPos, 0x111111, 30);
       this.ripples?.spawn({ x: p.x, z: p.z }, 0xffffff);
       this.ripples?.spawn({ x: p.x, z: p.z }, 0x66fff0);
+      this.ripples?.spawn({ x: p.x, z: p.z }, 0xffc36a);
       this.preyHerd?.collapse(h.impactPrey, { explode: true });
       h.impactPrey = null;
     }
@@ -1130,6 +1926,7 @@ export class SlimeCreature {
     if (h.phase === 'idle') {
       h.cooldown -= dt;
       if (
+        !this.ambushLock &&
         h.cooldown <= 0 &&
         this.preyHerd &&
         this.state === 'idle' &&
@@ -1168,53 +1965,81 @@ export class SlimeCreature {
     this.core.getWorldPosition(from);
 
     if (h.phase === 'attract') {
-      // 吸引：張開光罩並慢慢把獵物往自己方向拉
-      const t = Math.min(1, h.t / 1.0);
-      h.domePower = 0.3 + t * 0.75;
-      h.beamPower = 0.15 + t * 0.35;
-      this.preyHerd.dragTo(h.prey, this.pos.x, this.pos.z, 1 - Math.exp(-dt * 0.55));
-      h.lastTarget.set(aim.x, aim.y, aim.z);
+      // 吸引：光罩從腳下炸開、吸力錐伸出去，獵物被慢慢拖向自己
+      const t = Math.min(1, h.t / 1.35);
+      const targetYaw = Math.atan2(preyPos.x - this.pos.x, preyPos.z - this.pos.z);
+      this.yaw = lerpAngle(this.yaw, targetYaw, 1 - Math.exp(-dt * 5.0));
+      h.domePower = 0.45 + t * 0.8;
+      h.beamPower = 0.25 + t * 0.5;
+      h.vortexPower = t * 0.55;
+      // 獵物只被拉到波紋前方，與膠體外緣保留安全距離，不會穿進本體。
+      const attractGap = this.bodyRadius * this.feedScale + 1.05;
+      const attractX = this.pos.x + Math.sin(this.yaw) * attractGap;
+      const attractZ = this.pos.z + Math.cos(this.yaw) * attractGap;
+      this.preyHerd.dragTo(h.prey, attractX, attractZ, 1 - Math.exp(-dt * 0.9));
+      h.lastTarget.set(attractX, 0.45, attractZ);
 
-      if (h.t >= 1.0) {
+      // 開場先往後仰、像吸氣一樣鼓起，讓「要開始了」看得出來
+      this.landSquash = Math.max(this.landSquash, Math.sin(t * Math.PI) * 0.35);
+      this.wobble = Math.max(this.wobble, 0.25 + t * 0.3);
+
+      if (h.t >= 1.35) {
         h.phase = 'drag';
         h.t = 0;
       }
     } else if (h.phase === 'drag') {
-      // 托拽：光束收緊，用力把獵物拽到身體前方
-      const t = Math.min(1, h.t / 1.35);
-      h.domePower = 1.0 - t * 0.25;
-      h.beamPower = 0.55 + t * 0.45;
+      // 托拽：光束收緊、獵物被猛力拽到面前，嘴巴張到最大
+      const t = Math.min(1, h.t / 1.6);
+      h.domePower = 1.15 - t * 0.22;
+      h.beamPower = 0.8;
+      h.vortexPower = 0.72 + t * 0.28;
 
-      const frontDist = 1.55;
+      // 拉到「全身波紋」的最前方；距離會隨進食後體型增加，避免接觸外膜。
+      const frontDist = this.bodyRadius * this.feedScale + 1.05;
       const tx = this.pos.x + Math.sin(this.yaw) * frontDist;
       const tz = this.pos.z + Math.cos(this.yaw) * frontDist;
-      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * (2.2 + t * 2.5)));
+      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * (3.0 + t * 3.4)));
       h.lastTarget.set(tx, 0.45, tz);
 
-      this.wobble = Math.max(this.wobble, t * 0.4);
+      this.wobble = Math.max(this.wobble, 0.45 + t * 0.35);
 
-      if (h.t >= 1.35) {
+      // 吸力錐上每隔一小段時間噴出一圈火花，像把獵物的能量剝下來
+      h.rippleTimer -= dt;
+      if (h.rippleTimer <= 0) {
+        h.rippleTimer = 0.16;
+        this.sparks?.burst(this._tmpV3.set(aim.x, 0.55, aim.z), t > 0.5 ? 0x9dfff0 : 0x6fa8b8, 5);
+      }
+
+      if (h.t >= 1.6) {
         h.phase = 'compress';
         h.t = 0;
       }
     } else if (h.phase === 'compress') {
-      // 壓扁：獵物貼在身體前被擠壓變形
-      h.domePower = 0.55;
-      h.beamPower = 0.85;
+      // 壓扁：先往後蓄力，再把獵物壓進身體前緣
+      h.domePower = 0.62;
+      h.beamPower = 1.0;
+      h.vortexPower = 1.0;
 
-      const frontDist = 1.25;
+      // 壓制仍停在嘴前安全線，電擊光束跨過最後一小段空間命中，不把獵物塞進身體。
+      const frontDist = this.bodyRadius * this.feedScale + 0.95;
       const tx = this.pos.x + Math.sin(this.yaw) * frontDist;
       const tz = this.pos.z + Math.cos(this.yaw) * frontDist;
-      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * 6.0));
-      if (this.preyHerd.setCompress) this.preyHerd.setCompress(h.prey, Math.min(1, h.t / 0.55));
+      this.preyHerd.dragTo(h.prey, tx, tz, 1 - Math.exp(-dt * 8.5));
+      if (this.preyHerd.setCompress) this.preyHerd.setCompress(h.prey, Math.min(1, h.t / 0.85));
       h.lastTarget.set(tx, 0.42, tz);
 
-      // 主體像咬合一樣擠壓
-      const press = Math.sin(h.t * 18) * 0.5 + 0.5;
-      this.landSquash = Math.max(this.landSquash, 0.4 + press * 0.5);
-      this.wobble = Math.max(this.wobble, 0.5);
+      // 主體像咬合一樣強力擠壓；前半段顫抖、後半段整隻往下一沉
+      const press = Math.sin(h.t * 24) * 0.5 + 0.5;
+      const windup = Math.min(1, h.t / 0.45);
+      this.landSquash = Math.max(this.landSquash, 0.55 + press * 0.9);
+      this.wobble = Math.max(this.wobble, 0.7 + windup * 0.9);
+      h.rippleTimer -= dt;
+      if (h.rippleTimer <= 0) {
+        h.rippleTimer = 0.1;
+        this.sparks?.burst(this._tmpV3.set(aim.x, 0.5, aim.z), 0xffffff, 3);
+      }
 
-      if (h.t >= 0.55) {
+      if (h.t >= 0.9) {
         h.phase = 'shock';
         h.t = 0;
 
@@ -1226,9 +2051,14 @@ export class SlimeCreature {
 
         this.onImpact?.({ prey });
 
-        this.discharge(2.4);
-        this.landSquash = 1.6;
-        this.wobble = 1.8;
+        // 命中時的三重地裂：三圈不同顏色的漣漪同時炸開
+        this.ripples?.spawn({ x: aim.x, z: aim.z }, 0xffffff);
+        this.ripples?.spawn({ x: aim.x, z: aim.z }, 0x66fff0);
+        this.ripples?.spawn({ x: aim.x, z: aim.z }, 0xffb050);
+
+        this.discharge(3.2);
+        this.landSquash = 2.3;
+        this.wobble = 2.4;
       }
     } else if (h.phase === 'shock') {
       h.beamPower = 0.12;
@@ -1242,15 +2072,15 @@ export class SlimeCreature {
       // 吸食：把爆裂能量吸入體內，身體鼓脹變大
       h.beamPower *= Math.exp(-dt * 6);
       h.domePower = 0;
+      h.vortexPower *= Math.exp(-dt * 5);
 
-      const t = Math.min(1, h.t / 1.15);
-      // 吸入時先鼓起再回落到更大的體型
-      const swell = Math.sin(t * Math.PI) * 0.22;
+      const t = Math.min(1, h.t / 1.9);
+      // 三次明顯的吞嚥脈衝，接著把獵物的能量收進體內。
+      const swell = Math.sin(t * Math.PI * 3.6) * 0.22 * (1 - t * 0.34);
       this.feedPulse = swell;
-      this.feedTarget = THREE.MathUtils.clamp(1 + (this.feedTarget - 1) + t * 0.0005, 1, 1.55);
       // 持續往目標體型靠攏（每次捕食增加一點）
       if (h.t < dt * 2) {
-        this.feedTarget = Math.min(1.55, this.feedTarget + 0.06);
+        this.feedTarget = Math.min(1.6, this.feedTarget + 0.12);
       }
       this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.2));
 
@@ -1261,9 +2091,10 @@ export class SlimeCreature {
         this.dischargeTimer = 0.12;
       }
 
-      this.huntRig.aimBeam(from, h.lastTarget, h.beamPower);
+      this.huntRig.aimBeam(h.lastTarget, from, h.beamPower);
+      this.huntRig.absorb(h.lastTarget, from, Math.max(0.18, 1 - t * 0.72), time);
 
-      if (h.t >= 1.15) {
+      if (h.t >= 1.9) {
         h.phase = 'recover';
         h.t = 0;
         this.huntRig.hideAll();
@@ -1272,6 +2103,7 @@ export class SlimeCreature {
     } else if (h.phase === 'recover') {
       h.beamPower *= Math.exp(-dt * 9);
       h.domePower *= Math.exp(-dt * 9);
+      h.vortexPower *= Math.exp(-dt * 9);
       this.feedPulse *= Math.exp(-dt * 4);
       this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 3));
 
@@ -1291,13 +2123,27 @@ export class SlimeCreature {
       this.huntRig.placeDome(aim, domeR, h.domePower);
     }
     this.huntRig.aimBeam(from, h.phase === 'shock' ? h.lastTarget : aim, h.beamPower);
+    // 吸力錐與螺旋粒子：只在真正把獵物往嘴裡吸的階段開啟
+    if (['attract', 'drag', 'compress'].includes(h.phase)) {
+      this.huntRig.aimVortex(from, aim, h.vortexPower, time);
+      this.huntRig.suction(from, aim, h.vortexPower, time);
+    } else {
+      this.huntRig.aimVortex(from, aim, 0, time);
+      this.huntRig.suction(from, aim, 0, time);
+    }
   }
 
-  /** 分裂動畫：身體左右拉長、中央亮出一道縫，然後彈出新個體 */
+  /**
+   * 繁殖動畫：三階段時間軸（總長 REPRO_TOTAL 秒）
+   *   gather  零件從四面八方螺旋飛入，聚成懸浮零件球
+   *   channel 生物轉向零件球、三道光束注入能量，零件加速旋轉收緊
+   *   birth   零件塌縮、爆閃，新個體從零件球中心誕生
+   */
   _updateSplit(dt, time) {
     this.split.cooldown = Math.max(0, this.split.cooldown - dt);
 
     if (!this.split.active) {
+      this.reproduceRig.update(dt, time, null);
       if (this.splitSeam.visible) {
         this.splitSeam.material.opacity *= Math.exp(-dt * 9);
         if (this.splitSeam.material.opacity < 0.02) this.splitSeam.visible = false;
@@ -1305,35 +2151,75 @@ export class SlimeCreature {
       return;
     }
 
-    this.split.t += dt / 1.05;
-    const t = Math.min(1, this.split.t);
+    const s = this.split;
+    s.elapsed += dt;
+    s.t = Math.min(1, s.elapsed / REPRO_TOTAL);
 
-    const seam = Math.sin(Math.min(1, t) * Math.PI);
-    this.splitSeam.visible = true;
-    this.splitSeam.material.opacity = seam * 1.1;
-    this.splitSeam.scale.set(0.08 + seam * 0.14, 1.4 + seam * 1.2, 1);
-
-    // 拉到最開的時候，從側面掉出一隻小的
-    if (!this.split.spawned && t > 0.42) {
-      this.split.spawned = true;
-
-      const rightX = Math.cos(this.yaw);
-      const rightZ = -Math.sin(this.yaw);
-      const sx = this.pos.x + rightX * 1.15;
-      const sz = this.pos.z + rightZ * 1.15;
-
-      this.preyHerd?.spawnOffspring({ x: sx, z: sz }, 0.62);
-      this.ripples.spawn({ x: sx, z: sz }, 0xeaffff);
-      this.sparks?.burst(new THREE.Vector3(sx, 0.55, sz), 0xeaffff, 12);
-      this.discharge(1.5);
+    const GATHER = REPRO_GATHER;
+    const CHANNEL = REPRO_CHANNEL;
+    let phase;
+    let p;
+    if (s.elapsed < GATHER) {
+      phase = 'gather';
+      p = s.elapsed / GATHER;
+    } else if (s.elapsed < GATHER + CHANNEL) {
+      phase = 'channel';
+      p = (s.elapsed - GATHER) / CHANNEL;
+    } else {
+      phase = 'birth';
+      p = Math.min(1, (s.elapsed - GATHER - CHANNEL) / REPRO_BIRTH);
     }
 
-    if (t >= 1) {
-      this.split.active = false;
+    // 階段切換的演出與音效
+    if (phase !== s.phase) {
+      const prev = s.phase;
+      s.phase = phase;
+      const c = s.center;
+      if (phase === 'channel') {
+        this.sound?.reproduce('channel');
+        this.sparks?.burst(new THREE.Vector3(this.pos.x, 0.95, this.pos.z), 0x9df6ff, 10);
+      } else if (phase === 'birth' && (prev === 'channel' || !s.spawned)) {
+        s.spawned = true;
+        this.sound?.reproduce('birth');
+        // 新個體在零件球中心的高處成形，再一邊飄離母體、一邊慢慢降到地面
+        this.preyHerd?.spawnOffspring({ x: c.x, z: c.z }, 0.62, { awayFrom: this.pos, y: 1.85 });
+        this.sparks?.burst(new THREE.Vector3(c.x, 1.15, c.z), 0xeaffff, 22);
+        this.sparks?.burst(new THREE.Vector3(c.x, 1.55, c.z), 0x7ff9ff, 14);
+        this.landSquash = 0.8;
+        this.wobble = 1.0;
+      }
+    }
+
+    // 集氣時包覆全身的柔光：越接近誕生越亮、帶高頻閃爍
+    const channelP = phase === 'channel' ? p : phase === 'birth' ? 1 : 0;
+    const gatherP = phase === 'gather' ? p : phase === 'birth' ? 1 : 0;
+    let aura = phase === 'gather' ? gatherP * gatherP * 0.28 : phase === 'channel' ? 0.32 + channelP * 0.32 : 0.6;
+    if (phase === 'channel') aura *= 0.82 + 0.18 * Math.sin(time * 16.0);
+    if (phase === 'birth') aura *= Math.max(0, 1 - p * 2.2);
+    this.splitSeam.visible = aura > 0.015;
+    if (this.splitSeam.visible) {
+      this.splitSeam.material.opacity = aura;
+      const sc = 1 + channelP * 0.28 + (phase === 'birth' ? p * 1.6 : 0);
+      this.splitSeam.scale.set(2.1 * sc, 1.55 * sc, 1);
+    }
+
+    // 從生物體內核心的位置送出能量光束（軀體座標 → 世界座標）
+    const from = this._tmpV1.set(
+      this.pos.x + Math.sin(this.yaw) * 0.42,
+      0.98,
+      this.pos.z + Math.cos(this.yaw) * 0.42
+    );
+    this.reproduceRig.update(dt, time, { phase, p, from });
+
+    if (s.elapsed >= REPRO_TOTAL) {
+      s.active = false;
+      s.phase = 'none';
+      s.spawned = false;
+      this.reproduceRig.end();
       this.splitSeam.visible = false;
       this.userTarget = null;
       this.state = 'idle';
-      this.idleTimer = 1.4 + Math.random() * 1.2;
+      this.idleTimer = 1.5 + Math.random() * 1.3;
     }
   }
 
@@ -1397,7 +2283,8 @@ export class SlimeCreature {
     this._updateHunt(dt, time);
 
     const hunting = this.hunt.phase !== 'idle';
-    const busy = hunting || this.split.active;
+    const busy = hunting || this.split.active || this.ambushLock;
+    if (this.ambushLock) this.state = 'idle';
     this._updateIdleAction(dt, time, busy);
     this._updateBeaconWaves(dt);
 
@@ -1532,8 +2419,10 @@ export class SlimeCreature {
     this.walkPhase += dt * (1.8 + speed * 2.2);
     const pulseLift = Math.max(0, this.pulseValue) * 0.08 + this.thrustPower * 0.16 * speedNorm;
     this.bob = (pulseLift + Math.sin(time * 1.5) * 0.025) * (1 - this.dormantPower * 0.88);
+    // 休眠時只升高到「錨定」高度，不再像被長腳抬到半空；護環會包住硬化核心。
+    // 休眠（地底呼吸孔）時身體往下沉，頭頂剛好縮進圓頂底下。
     this.bodyHolder.position.y =
-      0.68 + this.dormantPower * 2.45 + this.ballPower * 0.26 - this.ambushPower * 0.16;
+      0.68 - this.dormantPower * 1.28 + this.ballPower * 0.26 - this.ambushPower * 0.16;
 
     this.landSquash = Math.max(0, this.landSquash - dt * 2.6);
     // 發波時只剩「傘帽收縮／綻放」的形變，身體不上下浮動（避免像抽搐）
@@ -1543,13 +2432,139 @@ export class SlimeCreature {
 
     // ── 根腳：把身體撐高時，六隻腳從底部伸出去插進地面 ─────────────
     const legPower = this.dormantPower;
+    const sleepBeat = legPower > 0.02 ? 0.5 + 0.5 * Math.sin(time * 1.35) : 0;
+    // 舊護環場景關閉，休眠視覺改為「地底呼吸孔」：圓頂、肋條、排氣管與地面電纜。
+    this.hibernateRig.visible = false;
+    this.hibernateField.visible = false;
+    for (const band of this.hibernateBands) band.visible = false;
+    this.hibernateNeedle.visible = false;
+    this.hibernateTip.visible = false;
+
+    // 呼吸：吸氣慢、吐氣短，用不對稱脈衝讓它像在呼吸而不是閃燈。
+    const breath = 0.5 + 0.5 * Math.sin(time * 1.15);
+    const breathPuff = Math.pow(breath, 3);
+    const burrowGrow = THREE.MathUtils.smoothstep(legPower, 0.02, 0.96);
+    const burrowVisible = legPower > 0.012;
+    this.hibernateBurrow.visible = burrowVisible;
+
+    if (burrowVisible) {
+      // 只在水平方向隨生長放大；垂直方向留給呼吸起伏與尖峰伸縮。
+      const domeScale = 0.72 + burrowGrow * 0.28;
+      this.hibernateBurrow.scale.set(domeScale, 1 + breathPuff * 0.03, domeScale);
+
+      // 磁場脈衝：每次週期性脈衝時，整團尖峰一起往外爆刺一下。
+      if (this.hibernatePulse.active) {
+        this.hibernatePulse.t += dt / this.hibernatePulse.duration;
+        if (this.hibernatePulse.t >= 1) this.hibernatePulse.active = false;
+      }
+      const pulse = this.hibernatePulse.active
+        ? Math.sin(Math.PI * THREE.MathUtils.clamp(this.hibernatePulse.t, 0, 1))
+        : 0;
+
+      // 黑亮材質：呼吸時微微透出青色，脈衝時更亮；尖峰伸縮交給下面的實例矩陣。
+      this.hibernateFerroMat.opacity = legPower * 0.98;
+      this.hibernateFerroMat.emissiveIntensity = legPower * (0.10 + breathPuff * 0.26 + pulse * 0.35);
+      this.hibernatePuddleMat.opacity = legPower * 0.96;
+
+      const spikes = this.hibernateBurrowSpikes;
+      const spikeData = this.hibernateBurrowSpikeData;
+      const dummy = this._ferroDummy;
+      // 磁場強度：呼吸高峰與脈衝時整團向外刺得更長。
+      const drive = 0.16 + 0.72 * breathPuff + 0.62 * pulse;
+      for (let i = 0; i < spikeData.length; i++) {
+        const s = spikeData[i];
+        // 從丘頂往邊緣擴散的一圈圈波紋 + 每根尖峰的細顫
+        const wave = 0.5 + 0.5 * Math.sin(time * 2.4 - s.ring * 6.2 + s.phase * 0.35);
+        const flutter = 0.5 + 0.5 * Math.sin(time * (6.5 + s.rate * 3.5) + s.phase * 2.1);
+        const len = s.height * burrowGrow * (0.30 + drive * (0.55 + 0.45 * wave) + flutter * 0.08);
+        const rad = s.rad * (1.08 - 0.16 * Math.min(1, len / Math.max(0.001, s.height)));
+        dummy.position.copy(s.pos);
+        dummy.quaternion.copy(s.quat);
+        dummy.scale.set(Math.max(0.02, rad), Math.max(0.02, len), Math.max(0.02, rad));
+        dummy.updateMatrix();
+        spikes.setMatrixAt(i, dummy.matrix);
+      }
+      spikes.instanceMatrix.needsUpdate = true;
+
+      // 薄磁液灘隨著呼吸與脈衝稍微張開。
+      this.hibernateBurrowPuddle.scale.set(1 + breathPuff * 0.035 + pulse * 0.07, 1 + breathPuff * 0.02, 1);
+
+      this.hibernateBurrowGlow.material.opacity = legPower * (0.07 + breathPuff * 0.15 + pulse * 0.26);
+      this.hibernateBurrowDirtMat.opacity = legPower * 0.5;
+      this.hibernateBurrowRockMat.opacity = legPower;
+
+      this.hibernateBurrowRing.material.opacity = legPower * (0.12 + breathPuff * 0.24 + pulse * 0.36);
+      this.hibernateBurrowRing.scale.setScalar(1 + breathPuff * 0.05 + pulse * 0.12);
+      this.hibernateBurrowCableMat.opacity = legPower * (0.55 + breathPuff * 0.3);
+
+      // 五條地面電纜從外圍匯流到磁流體灘邊緣。
+      for (let i = 0; i < this.hibernateBurrowCables.length; i++) {
+        const a = i * Math.PI * 2 / 5 + 0.2;
+        this._tmpV1.set(Math.cos(a) * 2.45, 0.03, Math.sin(a) * 2.45);
+        this._tmpV2.set(Math.cos(a) * 1.62, 0.05, Math.sin(a) * 1.62);
+        this._stretchCable(this.hibernateBurrowCables[i], this._tmpV1, this._tmpV2);
+      }
+
+      // 排氣：每 2.6–4 秒從尖峰縫隙吐出蒸氣與孢子。
+      this.hibernateEmitTimer -= dt;
+      if (this.hibernateEmitTimer <= 0) {
+        this.hibernateEmitTimer = 2.6 + Math.random() * 1.4;
+        const a = Math.random() * Math.PI * 2;
+        const r = 0.35 + Math.random() * 0.85;
+        const vx = Math.cos(a) * r;
+        const vz = Math.sin(a) * r;
+        const vy = 0.559 * Math.sqrt(Math.max(0, 1 - (r / 1.30) * (r / 1.30))) + 0.18;
+
+        const count = 2 + Math.floor(Math.random() * 2);
+        for (let k = 0; k < count; k++) {
+          const puff = this.hibernatePuffs.find((item) => !item.sprite.visible);
+          if (!puff) break;
+          puff.sprite.position.set(
+            vx + (Math.random() - 0.5) * 0.18,
+            vy + (Math.random() - 0.5) * 0.08,
+            vz + (Math.random() - 0.5) * 0.18
+          );
+          puff.velocity.set(
+            (Math.random() - 0.5) * 0.18,
+            0.5 + Math.random() * 0.32,
+            (Math.random() - 0.5) * 0.18
+          );
+          puff.baseScale = 0.22 + Math.random() * 0.16;
+          puff.duration = 1.3 + Math.random() * 0.7;
+          puff.life = 0;
+          puff.sprite.visible = true;
+        }
+
+        // 火花用世界座標
+        this._tmpV1.set(vx, vy - 0.08, vz);
+        this.hibernateBurrow.localToWorld(this._tmpV2.copy(this._tmpV1));
+        this.sparks?.burst(this._tmpV2, 0x7dffe6, 5);
+      }
+    }
+
+    // 排氣池每幀更新：即使剛解除休眠，也要讓最後幾團煙散完。
+    for (const puff of this.hibernatePuffs) {
+      if (!puff.sprite.visible) continue;
+      puff.life += dt / puff.duration;
+      if (puff.life >= 1) {
+        puff.sprite.visible = false;
+        continue;
+      }
+      const t = puff.life;
+      puff.sprite.position.addScaledVector(puff.velocity, dt);
+      puff.velocity.x += dt * 0.08;
+      puff.sprite.scale.setScalar(puff.baseScale * (1 + t * 3.4));
+      puff.sprite.material.opacity = (1 - t) * 0.26;
+    }
+
     const hipY = this.bodyHolder.position.y - 0.46;
     for (const leg of this.legs) {
-      const visible = legPower > 0.02;
+      // 沉入地底時腿會收回去，只剩地面上的呼吸孔。
+      const visible = legPower < 0.45;
       leg.mesh.visible = visible;
       if (!visible) continue;
 
-      const spread = 0.32 + legPower * 0.68;
+      const spread = 0.22 + legPower * 0.3;
       this._tmpV1.set(leg.hip.x, hipY, leg.hip.z);
       this._tmpV2.set(leg.foot.x * spread, 0.015, leg.foot.z * spread);
       this._tmpV3.subVectors(this._tmpV2, this._tmpV1);
@@ -1560,9 +2575,10 @@ export class SlimeCreature {
         leg.mesh.quaternion.setFromUnitVectors(this._legDown, this._tmpV3);
         const thick = 1 + legPower * 0.3;
         leg.mesh.scale.set(thick, len, thick);
+        leg.mesh.material.emissiveIntensity = 0.25 + sleepBeat * 0.85;
       }
 
-      const rootShow = legPower > 0.5;
+      const rootShow = false;
       for (const r of leg.rootlets) {
         r.mesh.visible = rootShow;
         if (!rootShow) continue;
@@ -1570,16 +2586,25 @@ export class SlimeCreature {
         r.mesh.quaternion.setFromUnitVectors(this._legDown, r.dir);
         const rr = (legPower - 0.5) / 0.5;
         r.mesh.scale.set(1, r.len * rr, 1);
+        r.mesh.material.emissiveIntensity = 0.35 + sleepBeat * 1.1;
       }
     }
 
     // 推進噴射時傘帽往前傾、滑行時優雅回仰，轉彎時側傾（冬眠時站直不動）
     const postureKeep = 1 - this.dormantPower * 0.95;
-    this.bodyHolder.rotation.y = this.bodyYaw;
+    // 捕獵吸引：整隻朝獵物壓低前傾，並帶一點左右搜尋的擺頭
+    const huntPose =
+      this.hunt.phase === 'attract' ? 1 :
+      this.hunt.phase === 'drag' ? 1.2 :
+      this.hunt.phase === 'compress' ? 1.15 : 0;
+    this.huntLean += (huntPose * 0.34 - this.huntLean) * (1 - Math.exp(-dt * 6.0));
+    const searchWobble = this.hunt.phase === 'attract' ? Math.sin(time * 4.6) * 0.075 : 0;
+    this.bodyHolder.rotation.y = this.bodyYaw + searchWobble;
     this.bodyHolder.rotation.x =
       ((0.14 * this.thrustPower - 0.04 * (1 - this.thrustPower)) * speedNorm +
         Math.sin(this.pulsePhase) * 0.025) *
-      postureKeep;
+      postureKeep +
+      this.huntLean * postureKeep;
     this.bodyHolder.rotation.z = this.turnLean * postureKeep;
 
     // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹
@@ -1589,18 +2614,28 @@ export class SlimeCreature {
 
     // 細緻形變主要由 vertex shader 驅動；這裡疊加整體伸縮、分裂、伏擊壓扁與縮球旋轉
     const stretch = this.stretch + this.wobble * 0.10;
-    const splitWave = this.split.active ? Math.sin(Math.min(1, this.split.t) * Math.PI) : 0;
+    const splitWave = this.split.active
+      ? Math.sin(Math.min(1, this.split.t) * Math.PI) * (0.7 + 0.3 * Math.sin(time * 8.0))
+      : 0;
     const ambushWide = 1 + this.ambushPower * 0.18;
     const ambushFlat = 1 - this.ambushPower * 0.34;
+    // 捕獵吸引程度（0 = 平常）：決定色素體往前凸、也決定本體略微前窄後長
+    const huntingAttract = this.hunt.phase === 'attract'
+      ? THREE.MathUtils.smoothstep(this.hunt.t, 0, 0.3) * 1.25
+      : this.hunt.phase === 'drag'
+        ? 1.2
+        : this.hunt.phase === 'compress'
+          ? 1.1
+          : 0;
     if (this.ballPower > 0.25) {
       this.body.mesh.rotation.y += dt * (4.0 + this.ballPower * 9.0);
     } else {
       this.body.mesh.rotation.y = wrapAngle(this.yaw - this.bodyYaw);
     }
     this.body.mesh.scale.set(
-      this.bodyRadius * grow * (1 + squash * 0.45) * (1 - stretch * 0.32) * (1 + splitWave * 0.58) * ambushWide,
-      this.bodyRadius * grow * (1 - squash * 0.65) * (1 + this.wobble * 0.06) * (1 - splitWave * 0.24) * ambushFlat,
-      this.bodyRadius * grow * (1 + squash * 0.35) * (1 + stretch * 0.65) * (1 + splitWave * 0.14) * ambushWide
+      this.bodyRadius * grow * (1 + squash * 0.45) * (1 - stretch * 0.32) * (1 + splitWave * 0.58) * ambushWide * (1 - huntingAttract * 0.08),
+      this.bodyRadius * grow * (1 - squash * 0.65) * (1 + this.wobble * 0.06) * (1 - splitWave * 0.24) * ambushFlat * (1 - huntingAttract * 0.05),
+      this.bodyRadius * grow * (1 + squash * 0.35) * (1 + stretch * 0.65) * (1 + splitWave * 0.14) * ambushWide * (1 + huntingAttract * 0.24)
     );
     this.body.mesh.position.set(
       0,
@@ -1631,7 +2666,12 @@ export class SlimeCreature {
     this.body.uniforms.uDormant.value = this.dormantPower;
     this.body.uniforms.uBall.value = this.ballPower;
     this.body.uniforms.uScatter.value = this.scatterPower;
-    this.body.uniforms.uBeacon.value = this.beaconPower;
+    // 繁殖時身體表面亮起共振波紋（借用誘捕的 uBeacon 著色器波段）
+    const reproBeacon = this.split.active
+      ? Math.sin(Math.min(1, this.split.t) * Math.PI) * 0.78
+      : 0;
+    this.body.uniforms.uBeacon.value = Math.max(this.beaconPower, reproBeacon);
+    this.body.uniforms.uHuntAttract.value = huntingAttract;
 
     this.skirt.uniforms.uTime.value = time;
     this.skirt.uniforms.uWalk.value = speedNorm;
@@ -1650,8 +2690,9 @@ export class SlimeCreature {
     );
 
     this.pool.uniforms.uTime.value = time;
+    // 休眠是沉入地底，不是被抬起來，所以黏液灘不再跟著升高。
     this.pool.uniforms.uLift.value = THREE.MathUtils.clamp(
-      this.bob * 3.5 + this.dormantPower * 0.85 + this.scatterPower * 0.85 + this.ballPower * 0.6,
+      this.bob * 3.5 + this.scatterPower * 0.85 + this.ballPower * 0.6,
       0,
       1
     );
@@ -1659,8 +2700,13 @@ export class SlimeCreature {
     // 齒輪隨水母每次收縮噴射同步加速咬合；冬眠時停轉、解體時飛散翻滾
     const preSpinBoost =
       this.idleAction.type === 'disassemble' && this.idleAction.t < 0.55 ? 4.2 : 0;
+    // 繁殖時齒輪加速咬合，像把機械能量整個催起來
+    const reproSpin =
+      this.split.active
+        ? this.split.phase === 'channel' ? 2.9 : this.split.phase === 'gather' ? 1.5 : 1.0
+        : 0;
     const gearSpeed =
-      (1.0 + this.thrustPower * 1.45 + preSpinBoost) *
+      (1.0 + this.thrustPower * 1.45 + preSpinBoost + reproSpin) *
       (1 - this.dormantPower * 0.96) *
       (1 - this.scatterPower * 0.98);
     this.gearRig.rotation.y +=
@@ -1676,20 +2722,110 @@ export class SlimeCreature {
       const inBody = 1 - k;
       const pullIn = 1 - this.ballPower * 0.65;
       const arc = Math.sin(k * Math.PI) * (0.35 + d.scatterDist * 0.22);
-      gear.mesh.position.set(
+      d.mount.position.set(
         (d.base.x + Math.sin(time * d.speed + d.phase) * d.ampX) * pullIn * inBody + d.land.x * k,
         (d.base.y + Math.sin(time * d.speed * 1.37 + d.phase * 1.7) * d.ampY) * pullIn * inBody + d.land.y * k + arc,
         (d.base.z + Math.cos(time * d.speed * 0.81 + d.phase * 2.1) * d.ampZ) * pullIn * inBody + d.land.z * k
       );
-      gear.mesh.rotation.x =
-        Math.sin(time * d.tumbleX + d.phase) * 1.1 * inBody + d.landSpinX * k;
-      gear.mesh.rotation.y =
-        Math.cos(time * d.tumbleY + d.phase * 1.4) * 1.3 * inBody + d.landSpinY * k;
+      // 基礎傾角 + 散射翻滾：齒輪不再全部貼在同一個平面
+      d.mount.rotation.set(
+        d.tilt[0] + d.landSpinX * k + d.tumbleX * k,
+        d.tilt[1] + d.landSpinY * k + d.tumbleY * k,
+        d.tilt[2] + d.tumbleZ * k
+      );
       gear.update(dt, gearSpeed);
     }
 
-    // 腺體與核心：冬眠暗下去、伏擊略暗潛伏、解體跟著往外散飛
-    const glowFactor = (1 - this.dormantPower * 0.95) * (1 - this.ambushPower * 0.62);
+    // 衛星齒輪：繞著主輪公轉，公轉一圈會咬過主輪的每一段齒
+    const orbitAlive = 1 - this.dormantPower * 0.95 - this.scatterPower;
+    for (const o of this.orbitGears) {
+      o.angle += dt * o.speed * Math.max(0, gearSpeed) * orbitAlive * 0.6;
+      o.pivot.position.set(Math.cos(o.angle) * o.radius, Math.sin(o.angle) * o.radius, 0.07);
+      o.pivot.visible = this.scatterOffset < 0.35;
+      o.gear.update(dt, gearSpeed);
+    }
+
+    // 機械零件：天線擺動、電路板呼吸、線圈發熱；解體時整組縮掉
+    const mechAwake = Math.max(0, (1 - this.dormantPower) * (1 - this.scatterPower));
+    for (const a of this.mechParts.antennae) {
+      a.mount.rotation.x = a.baseTilt + Math.sin(time * 1.6 + a.phase) * 0.06 * mechAwake + this.thrustPower * 0.14;
+      a.mount.rotation.z = a.baseTilt * 0.4 + Math.cos(time * 1.25 + a.phase) * 0.07 * mechAwake + this.turnLean * 0.6;
+      const pulse = 0.5 + 0.5 * Math.sin(time * 3.2 + a.phase);
+      a.tip.material.opacity = (0.45 + pulse * 0.5) * mechAwake;
+      a.halo.material.opacity = 0.4 * pulse * mechAwake;
+    }
+    this.mechParts.pcbMat.emissiveIntensity =
+      (0.18 + 0.82 * (0.6 + 0.4 * Math.sin(time * 2.1))) * (0.15 + 0.85 * mechAwake);
+    this.mechParts.coilMat.emissiveIntensity =
+      (0.15 + 0.85 * (0.5 + 0.5 * Math.sin(time * 5.6))) * (0.15 + 0.85 * mechAwake);
+    this.mechParts.rodMat.emissiveIntensity = 0.3 + 0.4 * mechAwake;
+    this.mechRig.scale.setScalar(THREE.MathUtils.clamp(1 - this.scatterPower * 0.98, 0.02, 1));
+    this.mechRig.rotation.y = Math.sin(time * 0.4) * 0.06;
+    const crankAngle = this.gears[2].wheel.rotation.z;
+    const crankX = -0.50 + Math.cos(crankAngle) * 0.17;
+    const crankY = 0.68 + Math.sin(crankAngle) * 0.17;
+    const pistonX = 0.43 + Math.cos(crankAngle) * 0.14;
+    this.crankPin.position.set(crankX, crankY, 0.15);
+    this.pistonHead.position.x = pistonX;
+    const rodDx = pistonX - crankX;
+    const rodDy = 0.88 - crankY;
+    this.pistonRod.position.set((pistonX + crankX) * 0.5, (0.88 + crankY) * 0.5, 0.15);
+    this.pistonRod.scale.x = Math.sqrt(rodDx * rodDx + rodDy * rodDy);
+    this.pistonRod.rotation.z = Math.atan2(rodDy, rodDx);
+
+    // 中央陀螺護環和三支活塞各自有不同相位，讓內部出現「同步但不整齊」的機械節奏。
+    const inner = this.innerMechanics;
+    const innerAlive = Math.max(0, mechAwake);
+    inner.rig.visible = innerAlive > 0.02;
+    inner.rotor.rotation.z += dt * gearSpeed * 2.8;
+    inner.rotor.rotation.y = Math.sin(time * 1.7) * 0.14;
+    for (let i = 0; i < inner.rings.length; i++) {
+      const ring = inner.rings[i];
+      ring.rotation.z += dt * gearSpeed * (i % 2 ? -0.8 : 0.55);
+      ring.material.emissiveIntensity = (0.22 + 0.72 * (0.5 + 0.5 * Math.sin(time * 3.0 + i))) * innerAlive;
+    }
+    for (let i = 0; i < inner.pistons.length; i++) {
+      const piston = inner.pistons[i];
+      const y = piston.baseY + Math.sin(time * (4.2 + i * 0.25) * Math.max(0.2, gearSpeed) + piston.phase) * 0.105 * innerAlive;
+      piston.head.position.y = y;
+      const rod = inner.rods[i];
+      rod.position.set(piston.head.position.x, (piston.barrel.position.y + y) * 0.5, piston.head.position.z);
+      rod.scale.y = Math.max(0.1, Math.abs(y - piston.barrel.position.y) * 2.0);
+      rod.quaternion.setFromUnitVectors(this._tmpV1.set(0, 1, 0), this._tmpV2.set(0, y - piston.barrel.position.y, 0).normalize());
+      piston.head.material.emissiveIntensity = (0.55 + 0.8 * (0.5 + 0.5 * Math.sin(time * 5.0 + piston.phase))) * innerAlive;
+    }
+
+    const exhaustOn = gearSpeed > 0.35 && this.dormantPower < 0.35 && this.scatterPower < 0.2;
+    this.steamTimer -= dt;
+    if (exhaustOn && this.steamTimer <= 0) {
+      const puff = this.engineSmoke.find((item) => !item.sprite.visible);
+      if (puff) {
+        puff.sprite.position.set(0.82 + (Math.random() - 0.5) * 0.16, 1.30, 0.12);
+        puff.velocity.set(0.14 + Math.random() * 0.2, 0.48 + Math.random() * 0.28, 0.06 + (Math.random() - 0.5) * 0.14);
+        puff.baseScale = 0.18 + Math.random() * 0.12;
+        puff.duration = 0.72 + Math.random() * 0.42;
+        puff.life = 0;
+        puff.sprite.visible = true;
+      }
+      this.steamTimer = 0.22 + Math.random() * 0.30;
+    }
+    for (const puff of this.engineSmoke) {
+      if (!puff.sprite.visible) continue;
+      puff.life += dt / puff.duration;
+      if (puff.life >= 1) {
+        puff.sprite.visible = false;
+        continue;
+      }
+      const t = puff.life;
+      puff.sprite.position.addScaledVector(puff.velocity, dt);
+      puff.sprite.scale.setScalar(puff.baseScale * (1 + t * 2.0));
+      puff.sprite.material.opacity = (1 - t) * 0.20;
+    }
+
+    // 腺體與核心：冬眠暗下去、伏擊略暗潛伏、解體跟著往外散飛；繁殖集氣時整體更亮
+    const reproGlow = this.split.active ? Math.sin(Math.min(1, this.split.t) * Math.PI) : 0;
+    const glowFactor =
+      (1 - this.dormantPower * 0.95) * (1 - this.ambushPower * 0.62) * (1 + reproGlow * 0.55);
     const breathe = 1 + Math.sin(time * 2.0) * 0.12 + this.thrustPower * 0.14;
     for (let i = 0; i < this.glands.length; i++) {
       const g = this.glands[i];
@@ -1719,8 +2855,12 @@ export class SlimeCreature {
       this.coreBasePos.y * (1 - this.ballPower * 0.5) * (1 - coreK) + this.coreLand.y * coreK + coreArc,
       this.coreBasePos.z * (1 - this.ballPower * 0.5) * (1 - coreK) + this.coreLand.z * coreK
     );
-    this.core.scale.setScalar((1 + Math.sin(time * 2.6) * 0.16 + this.thrustPower * 0.18) * (1 - this.dormantPower * 0.4));
-    this.core.material.opacity = 0.9 * glowFactor * sleepHeartbeat;
+    const ingestGlow =
+      this.hunt.phase === 'absorb'
+        ? 1 + 0.75 * (0.5 + 0.5 * Math.sin(time * 18))
+        : 1 + reproGlow * 0.35;
+    this.core.scale.setScalar((1 + Math.sin(time * 2.6) * 0.16 + this.thrustPower * 0.18) * ingestGlow * (1 - this.dormantPower * 0.4));
+    this.core.material.opacity = Math.min(1, 0.9 * glowFactor * sleepHeartbeat * ingestGlow);
 
     const fxKeep = (1 - this.dormantPower * 0.95) * (1 - this.scatterPower * 0.9);
 
@@ -1783,7 +2923,7 @@ export class SlimeCreature {
     const poolPulse = (1 + speedNorm * 0.05 + Math.sin(time * 1.25) * 0.012) * this.feedScale;
     this.pool.mesh.scale.setScalar(poolPulse);
     this.shadow.position.set(this.pos.x, 0.008, this.pos.z);
-    const shadowScale = 8.2 * this.feedScale * (1 - this.bob * 1.4);
+    const shadowScale = 4.6 * this.feedScale * (1 - this.bob * 1.4);
     this.shadow.scale.setScalar(shadowScale);
 
     if (speed > 0.2) {

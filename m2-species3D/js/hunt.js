@@ -140,6 +140,93 @@ export class HuntRig {
     this.beamGlow.renderOrder = 6;
     scene.add(this.beamGlow);
 
+    // ── 2.5 吸力錐與螺旋氣流 ───────────────────────────────────────
+    // 錐口朝向獵物、尖端接在嘴巴，像真空吸塵器的吸嘴；
+    // 表面有往內捲的條紋，配合螺旋粒子讓「吸」變得看得見。
+    this.vortexUniforms = {
+      uTime: { value: 0 },
+      uPower: { value: 0 },
+      uColor: { value: new THREE.Color(0x8ff7ff) },
+    };
+    this.vortex = new THREE.Mesh(
+      new THREE.ConeGeometry(1, 1, 18, 1, true),
+      new THREE.ShaderMaterial({
+        uniforms: this.vortexUniforms,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          varying vec3 vN;
+          varying vec3 vV;
+          void main() {
+            vUv = uv;
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vN = normalize(mat3(modelMatrix) * normal);
+            vV = normalize(cameraPosition - wp.xyz);
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform float uPower;
+          uniform vec3 uColor;
+          varying vec2 vUv;
+          varying vec3 vN;
+          varying vec3 vV;
+          void main() {
+            // 沿錐面往嘴巴捲的斜向條紋
+            float spiral = sin((vUv.x * 22.0) + vUv.y * 9.0 + uTime * 5.5);
+            float streaks = smoothstep(0.55, 1.0, spiral * 0.5 + 0.5);
+            // 錐口最亮、貼近嘴巴時收斂
+            float mouthFade = smoothstep(0.0, 0.35, vUv.y);
+            float rim = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 1.6);
+            float alpha = (streaks * 0.22 + rim * 0.35 + 0.05) * uPower * mouthFade;
+            vec3 col = uColor * (0.7 + streaks * 1.2 + rim * 1.4);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `,
+      })
+    );
+    this.vortex.visible = false;
+    this.vortex.renderOrder = 5;
+    scene.add(this.vortex);
+
+    // 螺旋粒子：從獵物沿著錐面繞進嘴巴
+    this.spiralStream = [];
+    for (let i = 0; i < 18; i++) {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTexture ?? null,
+        color: i % 4 === 0 ? 0xffd08a : 0xa9fbff,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      sprite.visible = false;
+      sprite.renderOrder = 7;
+      scene.add(sprite);
+      this.spiralStream.push(sprite);
+    }
+
+    // 吸收階段的能量顆粒沿光束逆向流回核心，避免只靠身體放大暗示吞食。
+    this.absorbStream = [];
+    for (let i = 0; i < 14; i++) {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowTexture ?? null,
+        color: i % 3 === 0 ? 0xffa64c : 0x8affee,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      sprite.visible = false;
+      sprite.renderOrder = 8;
+      scene.add(sprite);
+      this.absorbStream.push(sprite);
+    }
+
     // ── 3. 電擊折線 ───────────────────────────────────────────────────
     const positions = new Float32Array(BOLT_SEGMENTS * 3);
     const boltGeometry = new THREE.BufferGeometry();
@@ -182,7 +269,7 @@ export class HuntRig {
     this.ring.visible = visible;
     if (!visible) return;
 
-    this.dome.position.set(position.x, position.y + radius * 0.55, position.z);
+    this.dome.position.set(position.x, position.y + radius * 0.6, position.z);
     this.dome.scale.setScalar(radius);
     this.domeUniforms.uPower.value = power;
 
@@ -210,17 +297,17 @@ export class HuntRig {
     const orient = (mesh) => {
       mesh.position.copy(this._mid);
       mesh.quaternion.setFromUnitVectors(this._up, this._dir);
-      mesh.scale.set(0.05, len, 0.05);
+      mesh.scale.set(0.085, len, 0.085);
     };
     orient(this.beamCore);
     orient(this.beamSoft);
-    this.beamSoft.scale.set(0.20, len, 0.20);
+    this.beamSoft.scale.set(0.34, len, 0.34);
 
-    this.beamCore.material.opacity = 0.75 * power;
-    this.beamSoft.material.opacity = 0.16 * power;
+    this.beamCore.material.opacity = 0.62 * power;
+    this.beamSoft.material.opacity = 0.2 * power;
 
     this.beamGlow.position.copy(to);
-    this.beamGlow.scale.setScalar(2.0 + power * 1.8);
+    this.beamGlow.scale.setScalar(2.2 + power * 2.0);
     this.beamGlow.material.opacity = 0.5 * power;
   }
 
@@ -272,6 +359,74 @@ export class HuntRig {
     this.beamSoft.visible = false;
     this.beamGlow.visible = false;
     this.domeUniforms.uPower.value = 0;
+    this.vortex.visible = false;
+    this.vortexUniforms.uPower.value = 0;
+    for (const sprite of this.absorbStream) sprite.visible = false;
+    for (const sprite of this.spiralStream) sprite.visible = false;
+  }
+
+  /** 吸力錐：從嘴巴（from）張開到獵物（to），power 0~1。 */
+  aimVortex(from, to, power, time) {
+    const visible = power > 0.02;
+    this.vortex.visible = visible;
+    if (!visible) {
+      this.vortexUniforms.uPower.value = 0;
+      return;
+    }
+    this._dir.subVectors(to, from);
+    const len = this._dir.length();
+    if (len < 0.05) return;
+    this._dir.multiplyScalar(1 / len);
+    this._mid.addVectors(from, to).multiplyScalar(0.5);
+    this.vortex.position.copy(this._mid);
+    // 錐尖對準嘴巴：+Y（錐尖）要指向 from 的方向
+    this.vortex.quaternion.setFromUnitVectors(this._up, this._dir.clone().negate());
+    const width = 0.45 + power * 1.05;
+    this.vortex.scale.set(width, len, width);
+    this.vortexUniforms.uPower.value = power;
+    this.vortexUniforms.uTime.value = time;
+  }
+
+  /** 螺旋吸力粒子：沿錐面從獵物捲回嘴巴。 */
+  suction(from, to, power, time) {
+    const visible = power > 0.02;
+    const n = this.spiralStream.length;
+    for (let i = 0; i < n; i++) {
+      const sprite = this.spiralStream[i];
+      sprite.visible = visible;
+      if (!visible) continue;
+      const phase = (time * 1.05 + i / n) % 1;
+      const eased = phase * phase;
+      const t = 1 - eased;
+      const ang = (i / n) * Math.PI * 2 + time * 4.5;
+      const radius = (0.25 + (1 - t) * 1.15) * power;
+      sprite.position.set(
+        THREE.MathUtils.lerp(from.x, to.x, t) + Math.cos(ang) * radius,
+        THREE.MathUtils.lerp(from.y, to.y, t) + Math.sin(ang) * radius * 0.7,
+        THREE.MathUtils.lerp(from.z, to.z, t) + Math.sin(ang) * radius
+      );
+      const pulse = 0.6 + 0.4 * Math.sin(phase * Math.PI);
+      sprite.scale.setScalar((0.16 + pulse * 0.15) * power);
+      sprite.material.opacity = (0.2 + pulse * 0.55) * power;
+    }
+  }
+
+  absorb(from, to, power, time) {
+    for (let i = 0; i < this.absorbStream.length; i++) {
+      const sprite = this.absorbStream[i];
+      sprite.visible = power > 0.015;
+      if (!sprite.visible) continue;
+      const phase = (time * 0.78 + i / this.absorbStream.length) % 1;
+      const eased = phase * phase * (3 - 2 * phase);
+      const pulse = 0.75 + 0.25 * Math.sin(phase * Math.PI);
+      sprite.position.set(
+        THREE.MathUtils.lerp(from.x, to.x, eased),
+        THREE.MathUtils.lerp(from.y, to.y, eased) + Math.sin(phase * Math.PI * 2 + i) * 0.10,
+        THREE.MathUtils.lerp(from.z, to.z, eased)
+      );
+      sprite.scale.setScalar((0.28 + 0.18 * pulse) * power);
+      sprite.material.opacity = (0.42 + pulse * 0.42) * power;
+    }
   }
 
   update(dt, time) {

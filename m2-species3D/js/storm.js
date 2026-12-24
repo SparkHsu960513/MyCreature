@@ -18,11 +18,18 @@ export class Storm {
     this.scene = scene;
     this.bolts = [];
     this.timer = 5.0 + Math.random() * 4.0;
+    this.activity = 1;
+    this.flashScale = 1;
+    this.flashLevel = 0;
+    // 累計落雷次數，讓聲音系統偵測新落雷（同一幀可能連打兩道）
+    this.strikeCount = 0;
 
     for (let i = 0; i < boltCount; i++) {
       const positions = new Float32Array(SEGMENTS * 3);
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      // BufferGeometry 的 drawRange 只畫目前已出現的頂點，讓閃電從起點往落點竄出。
+      geometry.setDrawRange(0, 2);
 
       const material = new THREE.LineBasicMaterial({
         color: 0xbdf0ff,
@@ -101,6 +108,7 @@ export class Storm {
 
   /** 產生一次落雷 */
   strike() {
+    this.strikeCount++;
     const bolt = this.bolts[this.cursor];
     this.cursor = (this.cursor + 1) % this.bolts.length;
 
@@ -122,6 +130,7 @@ export class Storm {
     }
 
     this._jagged(bolt);
+    bolt.geometry.setDrawRange(0, 2);
     bolt.line.visible = true;
     bolt.life = 0;
     bolt.duration = 0.45 + Math.random() * 0.4;
@@ -171,12 +180,15 @@ export class Storm {
   }
 
   update(dt, time) {
-    this.timer -= dt;
-    if (this.timer <= 0) {
-      this.strike();
-      // 偶爾補一道比較弱的電弧
-      if (Math.random() < 0.25) this.strike();
-      this.timer = 6.0 + Math.random() * 8.0;
+    const activity = this.activity ?? 1;
+    if (activity > 0.01) {
+      this.timer -= dt * activity;
+      if (this.timer <= 0) {
+        this.strike();
+        // 偶爾補一道比較弱的電弧
+        if (Math.random() < 0.25 + Math.min(0.35, Math.max(0, activity - 1) * 0.08)) this.strike();
+        this.timer = 6.0 + Math.random() * 8.0;
+      }
     }
 
     for (const bolt of this.bolts) {
@@ -197,10 +209,15 @@ export class Storm {
       }
 
       const t = bolt.life;
+      // 前 22% 時間沿電弧逐段展開，之後完整顯示並逐漸淡出。
+      const reveal = THREE.MathUtils.clamp(t / 0.22, 0, 1);
+      const visiblePoints = Math.max(2, Math.ceil(SEGMENTS * reveal));
+      bolt.geometry.setDrawRange(0, visiblePoints);
       const blink = Math.sin(t * 46 + bolt.phase) * 0.5 + 0.5;
       bolt.material.opacity = Math.pow(1 - t, 1.2) * (0.25 + blink * 0.75);
     }
 
+    this.flashLevel = 0;
     if (this.flash.visible) {
       const t = Math.min(1, this.flash.material.opacity + 0.0001);
       // 光暈跟著同一顆計時器淡出：直接用最近一道電弧的殘留時間近似
@@ -208,12 +225,15 @@ export class Storm {
       for (const bolt of this.bolts) {
         if (bolt.line.visible) alive = Math.max(alive, bolt.material.opacity);
       }
-      this.flash.material.opacity = alive * 0.4;
-      this.flashLight.intensity = alive * 900;
+      this.flashLevel = alive;
+      const scale = this.flashScale ?? 1;
+      this.flash.material.opacity = alive * 0.4 * scale;
+      this.flashLight.intensity = alive * 900 * scale;
       if (alive <= 0.001) {
         this.flash.visible = false;
         this.flashLight.visible = false;
         this.flashLight.intensity = 0;
+        this.flashLevel = 0;
       }
       void t;
     }

@@ -55,10 +55,12 @@ export class Gear {
     });
     geo.translate(0, 0, -thickness / 2);
 
-    const mat = new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshPhysicalMaterial({
       color,
       metalness: 0.9,
-      roughness: 0.32,
+      roughness: 0.24,
+      clearcoat: 0.72,
+      clearcoatRoughness: 0.18,
       emissive,
       emissiveIntensity: 0.6,
     });
@@ -69,7 +71,7 @@ export class Gear {
     // 貫穿齒輪的軸心
     const axle = new THREE.Mesh(
       new THREE.CylinderGeometry(radius * 0.19, radius * 0.19, thickness * 2.2, 10),
-      new THREE.MeshStandardMaterial({ color: 0x30363d, metalness: 0.95, roughness: 0.4 })
+      new THREE.MeshPhysicalMaterial({ color: 0x30363d, metalness: 0.95, roughness: 0.28, clearcoat: 0.5, clearcoatRoughness: 0.2 })
     );
     axle.rotation.x = Math.PI / 2;
     this.mesh.add(axle);

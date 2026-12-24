@@ -55,6 +55,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
     uBall: { value: 0 },
     uScatter: { value: 0 },
     uBeacon: { value: 0 },
+    uHuntAttract: { value: 0 },
+    uFade: { value: 1 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -71,6 +73,7 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       uniform float uBall;
       uniform float uScatter;
       uniform float uBeacon;
+      uniform float uHuntAttract;
 
       varying vec3 vNormalW;
       varying vec3 vPosW;
@@ -97,10 +100,17 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         float beaconWave = sin(p.y * 9.0 - t * 7.5) * 0.055 * uBeacon
                          + sin(ang * 6.0) * 0.05 * uBeacon * (1.0 - rim);
 
+        // 捕獵波從前端穿過整個身體，不在嘴巴前方突然消失。
+        // p.z 是身體前後軸：波峰沿著 z 掃過，第二層細波讓背面也保留傳導感。
+        float ripple = sin(p.z * 7.0 - t * 12.5 + sin(ang * 3.0 + t * 1.8) * 0.45);
+        float ripple2 = sin(p.z * 15.0 - t * 19.0 + 1.7) * 0.42;
+        float wholeBodyPulse = 0.72 + 0.28 * sin(t * 8.0 + p.y * 3.0);
+        float huntWave = (ripple + ripple2) * 0.078 * uHuntAttract * wholeBodyPulse;
+
         // 冬眠硬化時的結晶稜線
         float facet = sin(ang * 6.0 + p.y * 2.5) * 0.045 * uDormant;
 
-        return scallop * rim + ringWave + beaconWave + facet;
+        return scallop * rim + ringWave + beaconWave + facet + huntWave;
       }
 
       vec3 shapePos(vec3 p, float d) {
@@ -124,6 +134,25 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         // 共振喇叭口：頂端中央微凹、外緣抬升
         float radial = length(p.xz);
         np.y += (radial * 0.35 - 0.18 * (1.0 - radial)) * uBeacon;
+
+        // 局部 +Z 是生物朝向：吸引時整隻往前凸成「吸口」。
+        // 分三層疊加：中段整體前傾、前緣錐狀突出、表面再疊一圈往前的脈動。
+        // 嘴巴只長在身體中段的一圈軟組織上：上下緣幾乎不動，
+        // 中間那一段往前拉成吸口，才不會整顆傘帽被壓成一條臘腸。
+        float bodyFwd = smoothstep(-0.72, 0.62, p.z);
+        float band = 1.0 - smoothstep(0.10, 0.58, abs(h - 0.02));
+        float snout = smoothstep(-0.05, 0.90, p.z) * band;
+        np.z += uHuntAttract * (snout * 0.62 + bodyFwd * 0.08 + 0.05 * sin(uTime * 9.0 + p.z * 7.0));
+        // 尖端收束成一個口：橫向稍微內縮，才不會只是整颗球往前平移
+        float pinch = 1.0 - uHuntAttract * snout * 0.24;
+        np.x *= pinch;
+        np.y *= pinch;
+
+        // 吸力渦流：以朝向軸為中心扭一圈，從側面看也看得到「往裡捲」的動作
+        float swirl = uHuntAttract * snout * 0.25 * sin(uTime * 7.0 - p.z * 5.0);
+        float cs = cos(swirl);
+        float ss = sin(swirl);
+        np.xy = mat2(cs, -ss, ss, cs) * np.xy;
 
         // 移動拖尾
         np.z -= rim * uDrag * 0.38 * (1.0 - uDormant) * (1.0 - uBeacon);
@@ -176,6 +205,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       uniform float uBall;
       uniform float uScatter;
       uniform float uBeacon;
+      uniform float uHuntAttract;
+      uniform float uFade;
 
       varying vec3 vNormalW;
       varying vec3 vPosW;
@@ -190,19 +221,19 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         float ndv = clamp(dot(N, V), 0.0, 1.0);
         float fres = pow(1.0 - ndv, 2.05);
 
-        vec3 sunDir = normalize(vec3(-0.50, 0.62, -0.42));
+        vec3 sunDir = normalize(vec3(-0.914, 0.310, 0.261));
         vec3 rimDir = normalize(vec3(0.62, 0.28, 0.74));
         float sun = clamp(dot(N, sunDir), 0.0, 1.0);
         float rim = clamp(dot(N, rimDir), 0.0, 1.0);
 
         vec3 amber = vec3(1.0, 0.52, 0.16);
-        vec3 cyan = vec3(0.14, 0.98, 0.86);
+        vec3 cyan = vec3(0.10, 0.42, 0.38);
 
         float tint = 0.5 + 0.5 * sin(uTime * 0.65 + vLocal.x * 1.4 + vLocal.z * 1.1);
         vec3 edgeCol = mix(cyan, amber, tint * 0.55);
 
-        vec3 deepJelly = vec3(0.016, 0.042, 0.048);
-        vec3 outerJelly = vec3(0.038, 0.110, 0.105);
+        vec3 deepJelly = vec3(0.006, 0.009, 0.011);
+        vec3 outerJelly = vec3(0.018, 0.026, 0.026);
         vec3 col = mix(deepJelly, outerJelly, smoothstep(-0.12, 0.18, vDisp) * 0.6 + vRim * 0.35);
 
         float ang = atan(vLocal.z, vLocal.x);
@@ -210,12 +241,12 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         float pulseBand = smoothstep(0.45, 0.98, sin(vLocal.y * 5.8 + uTime * 3.4 - uPulse * 1.8) * 0.5 + 0.5);
 
         float glowKeep = 1.0 - uDormant * 0.94;
-        col += cyan * radialRib * (0.10 + vRim * 0.18 + max(uPulse, 0.0) * 0.12) * glowKeep;
-        col += edgeCol * pulseBand * (0.08 + uWalk * 0.14 + max(uPulse, 0.0) * 0.10) * glowKeep;
+        col += cyan * radialRib * (0.035 + vRim * 0.075 + max(uPulse, 0.0) * 0.06) * glowKeep;
+        col += edgeCol * pulseBand * (0.025 + uWalk * 0.06 + max(uPulse, 0.0) * 0.05) * glowKeep;
 
-        col += edgeCol * fres * (0.72 + max(uPulse, 0.0) * 0.22) * glowKeep;
-        col += amber * sun * 0.14 * (1.0 - uDormant * 0.65);
-        col += cyan * rim * 0.16 * glowKeep;
+        col += edgeCol * fres * (0.34 + max(uPulse, 0.0) * 0.14) * glowKeep;
+        col += amber * sun * 0.15 * (1.0 - uDormant * 0.65);
+        col += cyan * rim * 0.075 * glowKeep;
 
         // 濕潤高光（冬眠硬化時轉為暗沉啞光）
         vec3 H = normalize(sunDir + V);
@@ -224,12 +255,19 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         float spec2 = pow(max(dot(N, normalize(rimDir + V)), 0.0), 64.0);
         float wet = 1.0 - uDormant * 0.85;
         col += vec3(1.0, 0.97, 0.88) * gloss * 0.20 * wet;
-        col += vec3(1.0, 0.99, 0.94) * spec * 0.92 * wet;
+        col += vec3(1.0, 0.99, 0.94) * spec * 1.25 * wet;
         col += vec3(0.55, 0.96, 1.0) * spec2 * 0.30 * glowKeep;
 
         // 冬眠硬化色：深沉暗黑甲殼
         vec3 dormantShell = vec3(0.015, 0.017, 0.020) + vec3(0.04, 0.042, 0.045) * sun;
         col = mix(col, dormantShell, uDormant * 0.86);
+
+        // 封存巢啟動時，硬化外殼會亮出不規則的電力封印線，讓休眠不是單純變黑。
+        float sealA = sin(vLocal.x * 18.0 + vLocal.y * 5.0 + uTime * 0.8);
+        float sealB = sin(vLocal.z * 22.0 - vLocal.y * 7.0 - uTime * 0.55);
+        float sealLines = smoothstep(0.93, 0.995, 0.5 + 0.5 * (sealA * sealB));
+        float sealPulse = 0.45 + 0.55 * sin(uTime * 1.35);
+        col += mix(cyan, amber, 0.35) * sealLines * uDormant * (0.18 + sealPulse * 0.42);
 
         // 聚合成高能量小球時：中心亮出聚合能量縫隙
         col += mix(cyan, vec3(0.95, 1.0, 1.0), fres) * uBall * (0.45 + fres * 0.8);
@@ -238,11 +276,19 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         float waveRing = smoothstep(0.55, 0.99, sin(vLocal.y * 10.0 - uTime * 8.5) * 0.5 + 0.5);
         col += mix(cyan, amber, 0.35 + 0.35 * sin(uTime * 3.0)) * waveRing * uBeacon * 0.75;
 
-        float alpha = mix(0.36, 0.88, fres) + vRim * 0.08 + pulseBand * 0.05;
+        // 吸引時：亮帶完整掃過前後軸；嘴部只額外加亮，不再壟罩整個波紋。
+        float huntBand = smoothstep(0.68, 0.985, sin(vLocal.z * 8.0 - uTime * 13.0) * 0.5 + 0.5);
+        float tip = smoothstep(0.72, 1.05, vLocal.z);
+        float mouth = smoothstep(0.90, 0.998, sin(length(vLocal.xy) * 15.0 - uTime * 13.0) * 0.5 + 0.5) * tip;
+        col += mix(cyan, vec3(0.82, 1.0, 1.0), 0.55) * huntBand * uHuntAttract * 0.72;
+        col += cyan * tip * uHuntAttract * 0.75;
+        col += vec3(0.86, 1.0, 0.97) * mouth * uHuntAttract * 0.7;
+
+        float alpha = mix(0.48, 0.92, fres) + vRim * 0.045 + pulseBand * 0.025;
         alpha = mix(alpha, 0.95, uDormant);
         alpha = mix(alpha, 0.92, uBall);
         alpha *= 1.0 - uScatter * 0.94;
-        alpha = clamp(alpha, 0.0, 0.96);
+        alpha = clamp(alpha, 0.0, 0.96) * uFade;
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -336,6 +382,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
     uDrag: { value: 0 },
     uDormant: { value: 0 },
     uHide: { value: 0 },
+    uFade: { value: 1 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -389,6 +436,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
       uniform float uPulse;
       uniform float uDormant;
       uniform float uHide;
+      uniform float uFade;
       varying float vT;
       varying vec3 vN;
       varying vec3 vW;
@@ -413,7 +461,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
 
         // 上下端都柔和羽化淡出，徹底消除接縫感；解體或縮球時隱藏
         float edgeFade = smoothstep(0.0, 0.24, vT) * smoothstep(1.0, 0.72, vT);
-        float alpha = (0.18 + fres * 0.28 + ribbon * 0.12) * edgeFade * (1.0 - uDormant * 0.75) * (1.0 - uHide);
+        float alpha = (0.18 + fres * 0.28 + ribbon * 0.12) * edgeFade * (1.0 - uDormant * 0.75) * (1.0 - uHide) * uFade;
         gl_FragColor = vec4(col, alpha);
       }
     `,
