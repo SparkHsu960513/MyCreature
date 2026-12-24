@@ -283,8 +283,10 @@ const creature = new SlimeCreature({
 });
 const creatureSound = new CreatureSound();
 creature.sound = creatureSound;
+// 背景小生物也會自己覓食長大，偶爾發出長笛般的悠長呼喚（共享同一套空間殘響）
+life.onVoice = (info) => creatureSound.lifeVoice(info);
 
-// ── 第四面牆互動：主生物突然像蜘蛛撲到鏡頭臉上，咀嚼後跳回 ──────────
+// ── 第四面牆互動：主生物突然撲到鏡頭前，像一團黏液罩住我們，再從體內伸出觸手戳戳 ──
 const ambush = new AmbushSystem({
   scene,
   camera,
@@ -331,6 +333,61 @@ function syncActionButtons() {
     }
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
+  }
+}
+
+// 左下角狀態面板：生命值（螢光橘雨傷害）與進化階段
+const vitalPanel = document.getElementById('vital');
+const vitalHealth = document.getElementById('vital-health');
+const vitalEvolve = document.getElementById('vital-evolve');
+const vitalStage = document.getElementById('vital-stage');
+const vitalNote = document.getElementById('vital-note');
+const vitalCache = { hp: -1, evo: -1, stage: '', note: '', low: false, hurt: false };
+
+function syncVitalUI() {
+  const hp = THREE.MathUtils.clamp(creature.health, 0, 1);
+  const hpPct = Math.round(hp * 1000) / 10;
+  if (hpPct !== vitalCache.hp) {
+    vitalCache.hp = hpPct;
+    vitalHealth.style.width = `${hpPct}%`;
+  }
+  const low = hp < 0.35;
+  if (low !== vitalCache.low) {
+    vitalCache.low = low;
+    vitalHealth.classList.toggle('low', low);
+  }
+  const hurt = creature.hurtVisual > 0.25;
+  if (hurt !== vitalCache.hurt) {
+    vitalCache.hurt = hurt;
+    vitalPanel.classList.toggle('hurt', hurt);
+  }
+  const evoTotal = 3 * 3;
+  const evoPct = Math.round(Math.min(1, creature.mealsEaten / evoTotal) * 100);
+  if (evoPct !== vitalCache.evo) {
+    vitalCache.evo = evoPct;
+    vitalEvolve.style.width = `${evoPct}%`;
+  }
+  const stage = `${creature.evolutionStage}/3`;
+  if (stage !== vitalCache.stage) {
+    vitalCache.stage = stage;
+    vitalStage.textContent = stage;
+  }
+  let note;
+  if (creature.dead) {
+    note = '解體中・等待下一個體接班';
+  } else if (creature.rainExposure > 0.08) {
+    note = creature.dormantPower > 0.62
+      ? '地底休眠中・隔絕橘雨侵蝕'
+      : '螢光橘雨侵蝕中・按 2 躲入冬眠';
+  } else if (creature.evolutionStage >= 3) {
+    note = '已達最終形態';
+  } else {
+    const nextAt = (creature.evolutionStage + 1) * 3;
+    note = `再捕食 ${Math.max(0, nextAt - creature.mealsEaten)} 隻進化下一階`;
+  }
+  if (note !== vitalCache.note) {
+    vitalCache.note = note;
+    vitalNote.textContent = note;
   }
 }
 
@@ -496,10 +553,18 @@ function animate() {
   }
 
   if (!frozen) {
+    // 先讓天氣進入主體，螢光橘雨（rain／storm）的雨量才會即時變成淋雨傷害。
+    creature.setWeather(weather.state);
     creature.update(dt, time);
     creatureSound.setWeather(weather.state);
+    // 背景落石砸出火堆時，火焰環境音跟著變旺
+    creatureSound.setEnvironment({
+      fire: 1 + Math.min(1.4, (debris.crashFires?.length || 0) * 0.4),
+      arc: 1 + Math.min(0.8, (creature.health < 0.25 && !creature.dead ? 0.4 : 0)),
+    });
     creatureSound.update(dt);
     syncActionButtons();
+    syncVitalUI();
     ripples.update(dt);
     sparks.update(dt);
     trail.update(dt);
@@ -527,9 +592,10 @@ function animate() {
     life.update(dt, time);
     sky.update(time);
     ground.uniforms.uTime.value = time;
-    // 草：風場推進 + 主生物走過時把草壓開
-    const grassPush = Math.max(0, 1 - creature.dormantPower) * Math.min(1, 0.4 + creature.bodyRadius);
-    ruins.updateGrass(time, creature.pos, grassPush, 2.4 + creature.bodyRadius * 1.6);
+    // 草：風場推進 + 主生物走過時把草壓開（進化後體型變大，壓草範圍也跟著放大）
+    const grownRadius = creature.bodyRadius * creature.feedScale;
+    const grassPush = Math.max(0, 1 - creature.dormantPower) * Math.min(1, 0.4 + grownRadius);
+    ruins.updateGrass(time, creature.pos, grassPush, 2.4 + grownRadius * 1.6);
   }
 
   // ── 鏡頭：只跟 X 軸（左右），Z 深度固定；滾輪改變遠近與俯角 ─────
@@ -540,8 +606,10 @@ function animate() {
   const driftX = Math.sin(time * 0.11) * 0.34;
   const driftY = Math.sin(time * 0.17) * 0.1;
 
-  const camDist = 12.6 * viewZoom;
-  const camH = 3.0 + 2.6 * viewZoom;
+  // 進化變大時鏡頭稍微拉遠，讓整隻主體仍留在畫面裡
+  const growthPull = 1 + Math.max(0, creature.feedScale - 1) * 0.3;
+  const camDist = 12.6 * viewZoom * growthPull;
+  const camH = 3.0 + 2.6 * viewZoom * growthPull;
   const lookH = 3.3 + 0.35 * (1 - (viewZoom - 0.55) / 1.3);
 
   // 獵殺定格時震一下（漫畫衝擊感）

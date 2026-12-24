@@ -12,6 +12,16 @@ const REPRO_CHANNEL = 1.5;
 const REPRO_BIRTH = 0.9;
 const REPRO_TOTAL = REPRO_GATHER + REPRO_CHANNEL + REPRO_BIRTH;
 
+// 螢光橘雨傷害：依 RULES.md 每秒遞減 2%～5%（滿雨量時 4.5%/秒）
+const RAIN_DAMAGE_PER_SEC = 0.045;
+// 進化：一開始是小小一隻，每吃 3 隻升一階、體型變大、長出新器官；第 3 階（共 9 隻）固定
+const EVOLUTION_MEALS = 3;
+const MAX_EVOLUTION_STAGE = 3;
+const BASE_BODY_SCALE = 0.72;
+const EVOLUTION_SCALE_STEP = 0.58;
+// 死亡解體後停留多久才接班（秒）
+const DEATH_HANDOFF_DELAY = 3.6;
+
 function lerpAngle(a, b, t) {
   let d = ((b - a + Math.PI) % TAU) - Math.PI;
   if (d < -Math.PI) d += TAU;
@@ -124,6 +134,25 @@ export class SlimeCreature {
     this.scatterOffset = 0;
     this.pendingMove = null;
 
+    // ── 螢光橘雨傷害、生命值與進化 ───────────────────────────────────
+    this.health = 1;          // 1 = 滿血，0 = 死亡
+    this.weatherRain = 0;     // 由 main.js 每幀寫入的目前雨量（0..1）
+    this.rainExposure = 0;    // 平滑後的實際淋雨量
+    this.hurtVisual = 0;      // 0..1 體色暗沉程度（平滑）
+    this.painPower = 0;       // 0..1 疼痛扭動強度（平滑）
+    this.punchAge = 99;       // 距離上次被雨滴「揍扁」過了多久
+    this.punchStrength = 1;
+    this.punchClock = 0.16;   // 下次被揍的倒數
+    this.punchSide = 1;
+    this.dead = false;
+    this.deathTimer = 0;
+    this.invulnTimer = 0;     // 接班／重生後的短暫無敵
+    this.evoFlash = 0;        // 進化時短暫亮起的閃光（1 → 0）
+    this.mealsEaten = 0;      // 這一隻個體總共吃了幾隻獵物
+    this.evolutionStage = 0;  // 0～3 階；每 3 隻升一階，第 3 階後固定
+    this.onDeath = null;
+    this.onSuccession = null;
+
     // 發波時的肢體動作：waveShape 為「吸氣收緊（+1）↔ 綻放外張（-0.6）」的連續值
     this.waveShape = 0;
 
@@ -161,12 +190,14 @@ export class SlimeCreature {
       beamPower: 0,
       vortexPower: 0,
       rippleTimer: 0,
+      grown: false,
       lastTarget: new THREE.Vector3(),
     };
 
-    // 吸食成長：每次捕食會變大一點（有上限）
-    this.feedScale = 1;
-    this.feedTarget = 1;
+    // 進化成長：一開始是一隻小小的幼體，每次進化（每吃 3 隻）整組軀體再放大一階。
+    this.evoBaseScale = BASE_BODY_SCALE;
+    this.feedScale = BASE_BODY_SCALE;
+    this.feedTarget = BASE_BODY_SCALE;
     this.feedPulse = 0;
     // 吸引／托拽時整隻往前傾倒的姿態（0 = 平常、越大越前傾）
     this.huntLean = 0;
@@ -517,6 +548,130 @@ export class SlimeCreature {
     this.core.position.copy(this.coreBasePos);
     this.core.renderOrder = 4;
     this.bodyHolder.add(this.core);
+
+    // ── 進化器官：每升一階，身上就多長出一組構造，讓外觀越來越複雜 ──
+    //   第 1 階：8 根青橘結晶棘刺（傘緣棘冠）
+    //   第 2 階：6 片下垂共振膜鰭 + 環繞本體的共振光環
+    //   第 3 階：6 根高聳星冠觸角（頂端帶發光晶粒）+ 外圈雙層星環
+    const evoMatCyan = new THREE.MeshStandardMaterial({
+      color: 0x2c7f78,
+      emissive: 0x2fe6cf,
+      emissiveIntensity: 1.4,
+      roughness: 0.26,
+      metalness: 0.28,
+      transparent: true,
+      opacity: 0.94,
+    });
+    const evoMatAmber = new THREE.MeshStandardMaterial({
+      color: 0x8a5325,
+      emissive: 0xff9a3c,
+      emissiveIntensity: 1.25,
+      roughness: 0.28,
+      metalness: 0.22,
+      transparent: true,
+      opacity: 0.94,
+    });
+    const evoMatFin = new THREE.MeshStandardMaterial({
+      color: 0x24736c,
+      emissive: 0x33e8d2,
+      emissiveIntensity: 0.85,
+      roughness: 0.18,
+      metalness: 0.12,
+      transparent: true,
+      opacity: 0.56,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const evoMatGlow = new THREE.MeshBasicMaterial({
+      color: 0xffd27a,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    evoMatCyan.userData.baseGlow = 1.4;
+    evoMatAmber.userData.baseGlow = 1.25;
+    evoMatFin.userData.baseGlow = 0.85;
+    this.evoMaterials = [evoMatCyan, evoMatAmber, evoMatFin];
+    this.evoMatGlow = evoMatGlow;
+    this.evoTiers = [];
+    this.evoRigs = new THREE.Group();
+    this.bodyHolder.add(this.evoRigs);
+    const evoUp = new THREE.Vector3(0, 1, 0);
+
+    // 第 1 階：傘緣棘冠
+    const evoTier1 = new THREE.Group();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * TAU + 0.18;
+      const spike = new THREE.Mesh(
+        new THREE.ConeGeometry(0.085, 0.48 + (i % 2) * 0.1, 6),
+        i % 2 === 0 ? evoMatCyan : evoMatAmber
+      );
+      const dir = new THREE.Vector3(Math.cos(a) * 0.82, 0.58, Math.sin(a) * 0.82).normalize();
+      spike.position.set(Math.cos(a) * 0.9, 0.02 + (i % 2) * 0.06, Math.sin(a) * 0.9);
+      spike.quaternion.setFromUnitVectors(evoUp, dir);
+      evoTier1.add(spike);
+    }
+    evoTier1.visible = false;
+    this.evoRigs.add(evoTier1);
+    this.evoTiers.push({ group: evoTier1, scale: 0, spin: 0.1, baseScale: 1 });
+
+    // 第 2 階：共振膜鰭 + 光環
+    const evoTier2 = new THREE.Group();
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU + 0.32;
+      const fin = new THREE.Mesh(new THREE.ConeGeometry(0.21, 0.72, 4, 1), evoMatFin);
+      const dir = new THREE.Vector3(Math.cos(a) * 0.92, -0.28, Math.sin(a) * 0.92).normalize();
+      fin.position.set(Math.cos(a) * 1.04, -0.24, Math.sin(a) * 1.04);
+      fin.quaternion.setFromUnitVectors(evoUp, dir);
+      fin.scale.set(1, 1, 0.42);
+      evoTier2.add(fin);
+    }
+    const evoBand = new THREE.Mesh(new THREE.TorusGeometry(1.07, 0.022, 8, 64), evoMatCyan);
+    evoBand.rotation.x = Math.PI / 2 + 0.16;
+    evoBand.position.y = -0.1;
+    evoTier2.add(evoBand);
+    const evoBand2 = new THREE.Mesh(new THREE.TorusGeometry(0.98, 0.014, 6, 56), evoMatAmber);
+    evoBand2.rotation.x = Math.PI / 2 - 0.22;
+    evoBand2.rotation.z = 0.35;
+    evoBand2.position.y = 0.16;
+    evoTier2.add(evoBand2);
+    evoTier2.visible = false;
+    this.evoRigs.add(evoTier2);
+    this.evoTiers.push({ group: evoTier2, scale: 0, spin: -0.14, baseScale: 1 });
+
+    // 第 3 階：星冠觸角 + 外圈星環
+    const evoTier3 = new THREE.Group();
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU + 0.52;
+      const r = 0.62 + (i % 2) * 0.12;
+      const h = 0.95 + (i % 2) * 0.3;
+      const spire = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.016, 0.05, h, 6),
+        i % 2 === 0 ? evoMatCyan : evoMatAmber
+      );
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      spire.position.set(x, 0.34 + h * 0.42, z);
+      spire.rotation.z = -Math.cos(a) * 0.3;
+      spire.rotation.x = Math.sin(a) * 0.3;
+      evoTier3.add(spire);
+      const tip = new THREE.Mesh(new THREE.OctahedronGeometry(0.075, 0), evoMatGlow);
+      tip.position.set(x * 1.28, 0.38 + h * 0.92, z * 1.28);
+      evoTier3.add(tip);
+    }
+    const evoHaloOuter = new THREE.Mesh(new THREE.TorusGeometry(1.24, 0.02, 8, 72), evoMatCyan);
+    evoHaloOuter.rotation.x = Math.PI / 2 + 0.3;
+    evoHaloOuter.position.y = 0.08;
+    evoTier3.add(evoHaloOuter);
+    const evoHaloInner = new THREE.Mesh(new THREE.TorusGeometry(1.08, 0.014, 6, 64), evoMatAmber);
+    evoHaloInner.rotation.x = Math.PI / 2 - 0.34;
+    evoHaloInner.rotation.z = -0.28;
+    evoHaloInner.position.y = 0.2;
+    evoTier3.add(evoHaloInner);
+    evoTier3.visible = false;
+    this.evoRigs.add(evoTier3);
+    this.evoTiers.push({ group: evoTier3, scale: 0, spin: 0.18, baseScale: 1 });
 
     // ── 解體四散用的黏液碎片（平時隱藏，解體時彈射懸浮） ────────────
     this.shards = [];
@@ -1294,6 +1449,7 @@ export class SlimeCreature {
 
 
   setDestination(x, z, { isDrag = false } = {}) {
+    if (this.dead) return;
     // 解體狀態下先快速重組，再走到玩家點的位置（不會瞬間把零件收回去）
     if (this.idleAction.type === 'disassemble') {
       const a = this.idleAction;
@@ -1336,6 +1492,7 @@ export class SlimeCreature {
 
   /** 射線有沒有打到牠的身體？（點牠 = 分裂，而不是叫牠走路） */
   hitTest(raycaster) {
+    if (this.dead) return false;
     if (this.split.active) return false;
     if (this.idleAction.type === 'disassemble') return false;
     return raycaster.intersectObjects([this.body.mesh, this.skirt.mesh], false).length > 0;
@@ -1347,6 +1504,7 @@ export class SlimeCreature {
    * 對外仍保留 triggerSplit 這個名字（原本的分裂入口）。
    */
   triggerSplit() {
+    if (this.dead) return false;
     if (this.ambushLock) return false;
     if (this.split.active || this.split.cooldown > 0) return false;
 
@@ -1411,6 +1569,7 @@ export class SlimeCreature {
 
   /** 主動啟動某種待機特殊行為（按鍵 1/2/3 切換；同一個行為再按一次即離場） */
   startIdleAction(type) {
+    if (this.dead) return false;
     if (this.ambushLock) return false;
     if (this.split.active) return false;
     const a = this.idleAction;
@@ -1912,6 +2071,7 @@ export class SlimeCreature {
     if (h.phase === 'shock') {
       h.phase = 'absorb';
       h.t = 0;
+      h.grown = false;
     }
   }
 
@@ -2067,6 +2227,7 @@ export class SlimeCreature {
       if (h.t >= 0.4) {
         h.phase = 'absorb';
         h.t = 0;
+        h.grown = false;
       }
     } else if (h.phase === 'absorb') {
       // 吸食：把爆裂能量吸入體內，身體鼓脹變大
@@ -2078,11 +2239,33 @@ export class SlimeCreature {
       // 三次明顯的吞嚥脈衝，接著把獵物的能量收進體內。
       const swell = Math.sin(t * Math.PI * 3.6) * 0.22 * (1 - t * 0.34);
       this.feedPulse = swell;
-      // 持續往目標體型靠攏（每次捕食增加一點）
-      if (h.t < dt * 2) {
-        this.feedTarget = Math.min(1.6, this.feedTarget + 0.12);
+      // 吃掉一隻就累積進化進度：每 3 隻升一階、體型跳一級；到第 3 階後固定不再變大。
+      if (!h.grown) {
+        h.grown = true;
+        this.mealsEaten += 1;
+        const nextStageAt = (this.evolutionStage + 1) * EVOLUTION_MEALS;
+        if (this.evolutionStage < MAX_EVOLUTION_STAGE && this.mealsEaten >= nextStageAt) {
+          this.evolutionStage += 1;
+          this.feedTarget = this.evoBaseScale + this.evolutionStage * EVOLUTION_SCALE_STEP;
+          this.evoFlash = 1;
+          this.feedPulse = Math.max(this.feedPulse, 0.42);
+          this.landSquash = Math.max(this.landSquash, 0.8);
+          this.wobble = Math.max(this.wobble, 0.9);
+          const bp = this._tmpV1.set(this.pos.x, 0.95 * this.feedScale, this.pos.z);
+          this.ripples?.spawn(this.pos, 0xffd27a);
+          this.ripples?.spawn(this.pos, 0x9dfff0);
+          this.sparks?.burst(bp, 0xffd58a, 28);
+          this.sparks?.burst(bp, 0x9dfff0, 18);
+          this.sound?.evolve?.(
+            this.evolutionStage / MAX_EVOLUTION_STAGE,
+            this.evolutionStage >= MAX_EVOLUTION_STAGE
+          );
+        } else if (this.evolutionStage < MAX_EVOLUTION_STAGE) {
+          this.evoFlash = Math.max(this.evoFlash, 0.28);
+          this.sound?.evolve?.(this.evolutionStage / MAX_EVOLUTION_STAGE, false);
+        }
       }
-      this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.2));
+      this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.4));
 
       this.wobble = Math.max(this.wobble, (1 - t) * 0.5);
       this.dischargeTimer -= dt;
@@ -2275,6 +2458,239 @@ export class SlimeCreature {
     attr.needsUpdate = true;
   }
 
+  /** 由 main.js 每幀傳入目前天氣狀態（只取用雨量，作為螢光橘雨傷害來源）。 */
+  setWeather(state) {
+    this.weatherRain = THREE.MathUtils.clamp(state?.rain ?? 0, 0, 1);
+  }
+
+  /** 被螢光橘雨滴打到：觸發一次「像被揍扁」的彈簧擠壓與悶響。 */
+  _rainPunch() {
+    const damage = 1 - this.health;
+    this.punchAge = 0;
+    this.punchStrength = 0.72 + 0.28 * damage + Math.random() * 0.12;
+    this.punchSide = Math.random() < 0.5 ? -1 : 1;
+    this.punchClock = (0.34 + Math.random() * 0.26) * (1 - damage * 0.28);
+    this.landSquash = Math.max(this.landSquash, 0.28);
+    this.wobble = Math.max(this.wobble, 0.65);
+    this.sound?.hurt?.(0.35 + damage * 0.5);
+
+    // 打中時濺出一點暗橘色雨滴火花
+    if (this.sparks && Math.random() < 0.55) {
+      const g = this.feedScale;
+      this._tmpV1.set(
+        this.pos.x + (Math.random() - 0.5) * 0.9 * g,
+        (0.65 + Math.random() * 0.35) * g,
+        this.pos.z + (Math.random() - 0.5) * 0.9 * g
+      );
+      this.sparks.burst(this._tmpV1, 0xc68a4b, 3);
+    }
+  }
+
+  /**
+   * 螢光橘雨傷害與死亡流程：
+   *   - 淋到雨時生命值每秒遞減（滿雨量 4.5%/秒，依 RULES.md 的 2%～5%）
+   *   - 雨滴週期性地把牠「揍扁」、扭動，體色漸漸暗沉
+   *   - 生命值歸零 → 解體散落地面 → 幾秒後由下一個小個體接班（沒有就生成新主體）
+   *   - 躲進地底呼吸孔（冬眠）、解體中或撲鏡頭事件期間不受雨傷
+   *   - 雨停後緩慢修復（RULES.md 的雨後養分修補）
+   */
+  _updateRainDamage(dt, time) {
+    this.invulnTimer = Math.max(0, this.invulnTimer - dt);
+    this.evoFlash *= Math.exp(-dt * 2.2);
+    this.punchAge += dt;
+
+    const disassembling = this.idleAction.type === 'disassemble';
+    const sheltered = this.dormantPower > 0.62 || disassembling || this.ambushLock;
+
+    if (this.dead) {
+      this.rainExposure *= Math.exp(-dt * 5);
+      this.deathTimer += dt;
+      this.hurtVisual += (1 - this.hurtVisual) * (1 - Math.exp(-dt * 3.0));
+      this.painPower *= Math.exp(-dt * 8);
+      if (this.deathTimer >= DEATH_HANDOFF_DELAY) this._succession();
+      return;
+    }
+
+    const raw = sheltered ? 0 : this.weatherRain;
+    this.rainExposure += (raw - this.rainExposure) * (1 - Math.exp(-dt * 4.5));
+
+    const takingDamage = this.rainExposure > 0.06 && this.invulnTimer <= 0 && !disassembling;
+    if (takingDamage) {
+      const before = this.health;
+      this.health = Math.max(0, this.health - RAIN_DAMAGE_PER_SEC * this.rainExposure * dt);
+      this.punchClock -= dt * (0.95 + (1 - this.health) * 1.15);
+      if (this.punchClock <= 0) this._rainPunch();
+      if (this.health <= 0 && before > 0) {
+        this._dieFromRain();
+        return;
+      }
+    } else if (this.rainExposure < 0.05 && !disassembling) {
+      // 雨停後緩慢修復（RULES.md：雨後養分修補）
+      this.health = Math.min(1, this.health + dt * 0.022);
+      this.punchClock = Math.min(this.punchClock, 0.16);
+    }
+
+    const damage = 1 - this.health;
+    const targetHurt = Math.max(damage, this.rainExposure * 0.42);
+    this.hurtVisual += (targetHurt - this.hurtVisual) * (1 - Math.exp(-dt * 2.8));
+
+    const targetPain = disassembling
+      ? 0
+      : Math.max(damage * 0.92, this.rainExposure * 0.6) * (this.invulnTimer > 0 ? 0.25 : 1);
+    this.painPower += (targetPain - this.painPower) * (1 - Math.exp(-dt * 4.2));
+  }
+
+  /** 雨傷致死：取消進行中的事、進入解體流程，計時後接班。 */
+  _dieFromRain() {
+    if (this.dead) return;
+    this.health = 0;
+    this._cancelSplitForDeath();
+    this._abortHunt();
+    this.startIdleAction('disassemble');
+    this.dead = true;
+    this.deathTimer = 0;
+    this.painPower = 0;
+    this.punchAge = 99;
+    this.hurtVisual = Math.max(this.hurtVisual, 0.82);
+    this.sound?.hurt?.(1, true);
+    this.onDeath?.({ x: this.pos.x, z: this.pos.z });
+  }
+
+  _cancelSplitForDeath() {
+    if (!this.split.active) return;
+    this.split.active = false;
+    this.split.phase = 'none';
+    this.split.spawned = false;
+    this.reproduceRig.end();
+    this.splitSeam.visible = false;
+    this.split.cooldown = 1.0;
+  }
+
+  /** 死亡後：優先切換到附近可接班的小個體；沒有就生成一隻新的主體。 */
+  _succession() {
+    if (!this.dead) return;
+    const deadX = this.pos.x;
+    const deadZ = this.pos.z;
+    const b = this.bounds;
+    const next = this.preyHerd?.takeoverNear?.(deadX, deadZ, 24) ?? null;
+
+    let nx;
+    let nz;
+    let inherited = false;
+    if (next) {
+      nx = THREE.MathUtils.clamp(next.x, b.x[0] + 0.6, b.x[1] - 0.6);
+      nz = THREE.MathUtils.clamp(next.z, b.z[0] + 0.6, b.z[1] - 0.6);
+      inherited = true;
+    } else {
+      // 場景裡沒有可接班的小個體 → 在屍體旁生成新的主體
+      const side = deadX > 0 ? -2.2 : 2.2;
+      nx = THREE.MathUtils.clamp(deadX + side, b.x[0] + 0.6, b.x[1] - 0.6);
+      nz = THREE.MathUtils.clamp(deadZ + 0.8, b.z[0] + 0.6, b.z[1] - 0.6);
+    }
+    this._reviveAt(nx, nz, inherited, next?.size ?? 0);
+  }
+
+  /** 在指定位置以全新狀態重生（接班或新生成的主體），保留同一個主控物件。 */
+  _reviveAt(x, z, inherited = false, inheritedSize = 0) {
+    this._abortHunt();
+    this._cancelSplitForDeath();
+    this._abortIdleAction();
+
+    this.dead = false;
+    this.deathTimer = 0;
+    this.health = 1;
+    this.rainExposure = 0;
+    this.hurtVisual = 0;
+    this.painPower = 0;
+    this.punchAge = 99;
+    this.punchStrength = 0;
+    this.punchClock = 0.18;
+    this.invulnTimer = 2.4;
+
+    this.pos.set(x, 0, z);
+    this.vel.set(0, 0, 0);
+    this.target.set(x, 0, z);
+    this.userTarget = null;
+    this.pendingMove = null;
+    this.noticeTimer = 0;
+    this.state = 'idle';
+    this.idleTimer = 1.6;
+    this.yaw = Math.random() * TAU;
+    this.bodyYaw = this.yaw;
+    this.yawRate = 0;
+    this.turnLean = 0;
+    this.stretch = 0;
+    this.wobble = 0;
+    this.landSquash = 0;
+
+    // 新個體從小小的幼體重新開始進化；若接班的小個體有覓食長大，起點會略大一些。
+    const inheritedBoost = inherited && inheritedSize > 0
+      ? THREE.MathUtils.clamp(inheritedSize / 0.66, 0.9, 1.45)
+      : 1;
+    this.evoBaseScale = BASE_BODY_SCALE * inheritedBoost;
+    this.feedScale = this.evoBaseScale;
+    this.feedTarget = this.evoBaseScale;
+    this.feedPulse = 0;
+    this.evoFlash = 0.5;
+    this.mealsEaten = 0;
+    this.evolutionStage = 0;
+    for (const tier of this.evoTiers) {
+      tier.scale = 0;
+      tier.group.visible = false;
+    }
+
+    const a = this.idleAction;
+    a.type = 'none';
+    a.mode = 'none';
+    a.after = null;
+    a.t = 0;
+    a.burstDone = false;
+    a.burstFired = false;
+    a.bursting = false;
+    a.waveTimer = 0;
+    a.reformDone = false;
+    a.cooldown = 0;
+    this.dormantPower = 0;
+    this.ballPower = 0;
+    this.scatterPower = 0;
+    this.scatterOffset = 0;
+    this.beaconPower = 0;
+    this.ambushPower = 0;
+    this.waveShape = 0;
+
+    this.hunt.phase = 'idle';
+    this.hunt.t = 0;
+    this.hunt.prey = null;
+    this.hunt.impactPrey = null;
+    this.hunt.domePower = 0;
+    this.hunt.beamPower = 0;
+    this.hunt.vortexPower = 0;
+    this.hunt.grown = false;
+    this.hunt.cooldown = 2.0;
+
+    this.split.active = false;
+    this.split.phase = 'none';
+    this.split.spawned = false;
+    this.split.cooldown = 0;
+    this.reproduceRig.end();
+    this.splitSeam.visible = false;
+
+    this.group.position.set(x, 0, z);
+    this.group.quaternion.identity();
+    this.group.scale.setScalar(1);
+    this.bodyHolder.scale.setScalar(1);
+    this.bodyHolder.rotation.set(0, this.yaw, 0);
+    this.bodyHolder.position.x = 0;
+    this.huntRig.hideAll();
+
+    // 接班／誕生閃光
+    this.ripples?.spawn(this.pos, inherited ? 0xffc36a : 0x8ffff0);
+    this.sparks?.burst(this._tmpV1.set(x, 1.0, z), 0xffd08a, 22);
+    this.sparks?.burst(this._tmpV1.set(x, 1.35, z), 0x8ffff0, 14);
+    this.sound?.evolve?.(0, false);
+    this.onSuccession?.({ inherited, x, z });
+  }
+
   update(dt, time) {
     const b = this.bounds;
 
@@ -2287,6 +2703,7 @@ export class SlimeCreature {
     if (this.ambushLock) this.state = 'idle';
     this._updateIdleAction(dt, time, busy);
     this._updateBeaconWaves(dt);
+    this._updateRainDamage(dt, time);
 
     if (this.hunt.phase !== this._soundHuntPhase) {
       this._soundHuntPhase = this.hunt.phase;
@@ -2421,8 +2838,10 @@ export class SlimeCreature {
     this.bob = (pulseLift + Math.sin(time * 1.5) * 0.025) * (1 - this.dormantPower * 0.88);
     // 休眠時只升高到「錨定」高度，不再像被長腳抬到半空；護環會包住硬化核心。
     // 休眠（地底呼吸孔）時身體往下沉，頭頂剛好縮進圓頂底下。
+    // 身體變大時，整組軀體（含齒輪與腺體）同步放大，沉入地底時也要沉得更深。
+    const growBase = this.feedScale;
     this.bodyHolder.position.y =
-      0.68 - this.dormantPower * 1.28 + this.ballPower * 0.26 - this.ambushPower * 0.16;
+      (0.68 - this.dormantPower * 1.28 + this.ballPower * 0.26 - this.ambushPower * 0.16) * growBase;
 
     this.landSquash = Math.max(0, this.landSquash - dt * 2.6);
     // 發波時只剩「傘帽收縮／綻放」的形變，身體不上下浮動（避免像抽搐）
@@ -2449,8 +2868,13 @@ export class SlimeCreature {
 
     if (burrowVisible) {
       // 只在水平方向隨生長放大；垂直方向留給呼吸起伏與尖峰伸縮。
-      const domeScale = 0.72 + burrowGrow * 0.28;
-      this.hibernateBurrow.scale.set(domeScale, 1 + breathPuff * 0.03, domeScale);
+      // 主體進化變大時，呼吸孔也跟著放大，才不會被巨大的軀體蓋住。
+      const burrowGrowScale = 0.72 + burrowGrow * 0.28;
+      this.hibernateBurrow.scale.set(
+        burrowGrowScale * growBase,
+        (1 + breathPuff * 0.03) * growBase,
+        burrowGrowScale * growBase
+      );
 
       // 磁場脈衝：每次週期性脈衝時，整團尖峰一起往外爆刺一下。
       if (this.hibernatePulse.active) {
@@ -2590,6 +3014,28 @@ export class SlimeCreature {
       }
     }
 
+    // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹；整組軀體（含體內齒輪、腺體）一起放大
+    this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.0));
+    this.feedPulse *= Math.exp(-dt * 3.5);
+    const grow = this.feedScale + this.feedPulse;
+    this.bodyHolder.scale.setScalar(grow);
+
+    // 螢光橘雨疼痛：像被連續揍扁的彈簧形變 + 高頻扭動
+    let punch = 0;
+    if (this.punchAge < 1.0) {
+      const pa = this.punchAge;
+      punch = pa < 0.06 ? pa / 0.06 : Math.exp(-(pa - 0.06) * 7.2) * Math.cos((pa - 0.06) * 22.0);
+      punch *= this.punchStrength;
+    }
+    const hurtWriggle = this.painPower;
+    const painXZ = Math.min(1.7, Math.max(0.58, 1 + punch * 0.30));
+    const painY = Math.min(1.38, Math.max(0.42, 1 - punch * 0.46));
+    const wrTwist = hurtWriggle * 0.055 * Math.sin(time * 12.8 + 2.1);
+    const wrRoll = hurtWriggle * (0.22 * Math.sin(time * 11.7) + 0.08 * Math.sin(time * 19.3 + 1.1));
+    const wrPitch = hurtWriggle * 0.14 * Math.sin(time * 14.6 + 0.7);
+    const wrYaw = hurtWriggle * 0.16 * Math.sin(time * 9.9 + 0.3);
+    const wrShiftX = hurtWriggle * 0.09 * Math.sin(time * 13.4 + 0.5);
+
     // 推進噴射時傘帽往前傾、滑行時優雅回仰，轉彎時側傾（冬眠時站直不動）
     const postureKeep = 1 - this.dormantPower * 0.95;
     // 捕獵吸引：整隻朝獵物壓低前傾，並帶一點左右搜尋的擺頭
@@ -2599,18 +3045,15 @@ export class SlimeCreature {
       this.hunt.phase === 'compress' ? 1.15 : 0;
     this.huntLean += (huntPose * 0.34 - this.huntLean) * (1 - Math.exp(-dt * 6.0));
     const searchWobble = this.hunt.phase === 'attract' ? Math.sin(time * 4.6) * 0.075 : 0;
-    this.bodyHolder.rotation.y = this.bodyYaw + searchWobble;
+    this.bodyHolder.position.x = wrShiftX;
+    this.bodyHolder.rotation.y = this.bodyYaw + searchWobble + wrYaw;
     this.bodyHolder.rotation.x =
       ((0.14 * this.thrustPower - 0.04 * (1 - this.thrustPower)) * speedNorm +
         Math.sin(this.pulsePhase) * 0.025) *
       postureKeep +
-      this.huntLean * postureKeep;
-    this.bodyHolder.rotation.z = this.turnLean * postureKeep;
-
-    // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹
-    this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.0));
-    this.feedPulse *= Math.exp(-dt * 3.5);
-    const grow = this.feedScale + this.feedPulse;
+      this.huntLean * postureKeep +
+      wrPitch;
+    this.bodyHolder.rotation.z = this.turnLean * postureKeep + wrRoll;
 
     // 細緻形變主要由 vertex shader 驅動；這裡疊加整體伸縮、分裂、伏擊壓扁與縮球旋轉
     const stretch = this.stretch + this.wobble * 0.10;
@@ -2633,9 +3076,9 @@ export class SlimeCreature {
       this.body.mesh.rotation.y = wrapAngle(this.yaw - this.bodyYaw);
     }
     this.body.mesh.scale.set(
-      this.bodyRadius * grow * (1 + squash * 0.45) * (1 - stretch * 0.32) * (1 + splitWave * 0.58) * ambushWide * (1 - huntingAttract * 0.08),
-      this.bodyRadius * grow * (1 - squash * 0.65) * (1 + this.wobble * 0.06) * (1 - splitWave * 0.24) * ambushFlat * (1 - huntingAttract * 0.05),
-      this.bodyRadius * grow * (1 + squash * 0.35) * (1 + stretch * 0.65) * (1 + splitWave * 0.14) * ambushWide * (1 + huntingAttract * 0.24)
+      this.bodyRadius * painXZ * (1 + wrTwist) * (1 + squash * 0.45) * (1 - stretch * 0.32) * (1 + splitWave * 0.58) * ambushWide * (1 - huntingAttract * 0.08),
+      this.bodyRadius * painY * (1 - squash * 0.65) * (1 + this.wobble * 0.06) * (1 - splitWave * 0.24) * ambushFlat * (1 - huntingAttract * 0.05),
+      this.bodyRadius * painXZ * (1 - wrTwist) * (1 + squash * 0.35) * (1 + stretch * 0.65) * (1 + splitWave * 0.14) * ambushWide * (1 + huntingAttract * 0.24)
     );
     this.body.mesh.position.set(
       0,
@@ -2648,9 +3091,9 @@ export class SlimeCreature {
     const skirtWaveXZ = 1 - this.waveShape * 0.10;
     const skirtWaveY = 1 + this.waveShape * 0.07;
     this.skirt.mesh.scale.set(
-      (1 + this.landSquash * 0.14 + splitWave * 0.20) * grow * ambushWide * skirtWaveXZ,
-      1 * grow * ambushFlat * skirtWaveY,
-      (1 + this.landSquash * 0.14 + stretch * 0.55 + splitWave * 0.16) * grow * ambushWide * skirtWaveXZ
+      (1 + this.landSquash * 0.14 + splitWave * 0.20) * painXZ * (1 + wrTwist) * ambushWide * skirtWaveXZ,
+      1 * Math.max(0.6, 1 - punch * 0.28) * ambushFlat * skirtWaveY,
+      (1 + this.landSquash * 0.14 + stretch * 0.55 + splitWave * 0.16) * painXZ * (1 - wrTwist) * ambushWide * skirtWaveXZ
     );
     this.skirt.mesh.position.z = -this.trailOffset * 1.35;
 
@@ -2672,6 +3115,18 @@ export class SlimeCreature {
       : 0;
     this.body.uniforms.uBeacon.value = Math.max(this.beaconPower, reproBeacon);
     this.body.uniforms.uHuntAttract.value = huntingAttract;
+    this.body.uniforms.uHurt.value = this.hurtVisual;
+    const evolveVisual = THREE.MathUtils.clamp(
+      this.evolutionStage / MAX_EVOLUTION_STAGE + this.evoFlash * 0.35,
+      0,
+      1
+    );
+    this.body.uniforms.uEvolve.value = evolveVisual;
+    this.body.uniforms.uPain.value = THREE.MathUtils.clamp(
+      this.painPower + Math.max(0, punch) * 0.45,
+      0,
+      1
+    );
 
     this.skirt.uniforms.uTime.value = time;
     this.skirt.uniforms.uWalk.value = speedNorm;
@@ -2688,8 +3143,12 @@ export class SlimeCreature {
       this.beaconPower * 0.9,
       this.ambushPower * 0.65
     );
+    this.skirt.uniforms.uHurt.value = this.hurtVisual;
+    this.skirt.uniforms.uPain.value = this.painPower;
+    this.skirt.uniforms.uEvolve.value = evolveVisual;
 
     this.pool.uniforms.uTime.value = time;
+    this.pool.uniforms.uHurt.value = this.hurtVisual;
     // 休眠是沉入地底，不是被抬起來，所以黏液灘不再跟著升高。
     this.pool.uniforms.uLift.value = THREE.MathUtils.clamp(
       this.bob * 3.5 + this.scatterPower * 0.85 + this.ballPower * 0.6,
@@ -2738,10 +3197,12 @@ export class SlimeCreature {
 
     // 衛星齒輪：繞著主輪公轉，公轉一圈會咬過主輪的每一段齒
     const orbitAlive = 1 - this.dormantPower * 0.95 - this.scatterPower;
-    for (const o of this.orbitGears) {
+    for (let i = 0; i < this.orbitGears.length; i++) {
+      const o = this.orbitGears[i];
       o.angle += dt * o.speed * Math.max(0, gearSpeed) * orbitAlive * 0.6;
       o.pivot.position.set(Math.cos(o.angle) * o.radius, Math.sin(o.angle) * o.radius, 0.07);
-      o.pivot.visible = this.scatterOffset < 0.35;
+      // 衛星齒輪隨進化階段陸續長出來：第 1 階多一顆、第 2 階再多一顆
+      o.pivot.visible = this.scatterOffset < 0.35 && this.evolutionStage >= i + 1;
       o.gear.update(dt, gearSpeed);
     }
 
@@ -2822,10 +3283,41 @@ export class SlimeCreature {
       puff.sprite.material.opacity = (1 - t) * 0.20;
     }
 
+    // 進化器官：每一階的附肢慢慢「長出來」，解體、縮球、冬眠或死亡時收回去；
+    // 受傷時也會跟內部腺體一起變暗。
+    const evoHide = Math.max(
+      this.dead ? 1 : 0,
+      THREE.MathUtils.smoothstep(this.scatterPower, 0.02, 0.2),
+      THREE.MathUtils.smoothstep(this.ballPower, 0.18, 0.55),
+      THREE.MathUtils.smoothstep(this.dormantPower, 0.12, 0.5)
+    );
+    const evoGlowScale = (0.35 + 0.65 * evolveVisual) * (1 - this.hurtVisual * 0.72);
+    for (const mat of this.evoMaterials) {
+      mat.emissiveIntensity = mat.userData.baseGlow * evoGlowScale;
+    }
+    this.evoMatGlow.opacity = THREE.MathUtils.clamp(0.55 + 0.4 * evolveVisual - this.hurtVisual * 0.4, 0.12, 0.96);
+    for (let i = 0; i < this.evoTiers.length; i++) {
+      const tier = this.evoTiers[i];
+      const target = this.evolutionStage > i ? 1 : 0;
+      tier.scale += (target - tier.scale) * (1 - Math.exp(-dt * 3.2));
+      const show = tier.scale > 0.015 && evoHide < 0.96;
+      tier.group.visible = show;
+      if (!show) continue;
+      const s = tier.scale * (1 - evoHide) * (1 + this.evoFlash * 0.12);
+      tier.group.scale.setScalar(Math.max(0.001, s * tier.baseScale));
+      tier.group.rotation.y = time * tier.spin + i * 0.4;
+      tier.group.rotation.x = Math.sin(time * 1.1 + i) * 0.03;
+      tier.group.position.y = Math.sin(time * 1.6 + i * 1.3) * 0.025;
+    }
+
     // 腺體與核心：冬眠暗下去、伏擊略暗潛伏、解體跟著往外散飛；繁殖集氣時整體更亮
     const reproGlow = this.split.active ? Math.sin(Math.min(1, this.split.t) * Math.PI) : 0;
     const glowFactor =
-      (1 - this.dormantPower * 0.95) * (1 - this.ambushPower * 0.62) * (1 + reproGlow * 0.55);
+      (1 - this.dormantPower * 0.95) *
+      (1 - this.ambushPower * 0.62) *
+      (1 - this.hurtVisual * 0.72) *
+      (1 + reproGlow * 0.55) *
+      (1 + evolveVisual * 0.45);
     const breathe = 1 + Math.sin(time * 2.0) * 0.12 + this.thrustPower * 0.14;
     for (let i = 0; i < this.glands.length; i++) {
       const g = this.glands[i];

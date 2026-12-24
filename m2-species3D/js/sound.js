@@ -41,13 +41,18 @@ export class CreatureSound {
 
     // 天氣環境音（連續層）：由 main.js 每幀傳入 weather.state
     this.ambience = null;
-    this.weatherTarget = { rain: 0, wind: 0, sand: 0, amber: 0 };
+    this.weatherTarget = { rain: 0, wind: 0, sand: 0, amber: 0, storm: 0 };
     this._curRain = 0;
     this._curWind = 0;
     this._curSand = 0;
     this._curAmber = 0;
     this._ambTimer = 0;
     this._weatherNoise = null;
+
+    // 常駐環境層：遺跡低鳴、火焰燃燒、電弧放電。音量倍率可由 main.js 動態調整
+    this.envTarget = { rumble: 1, fire: 1, arc: 1 };
+    this._envCrackleTimer = 0.35;
+    this._envArcTimer = 2.4;
   }
 
   async toggle() {
@@ -251,6 +256,106 @@ export class CreatureSound {
     sandLowLp.connect(this.sandLowGain);
     this.sandLowGain.connect(ambience);
     this._sandLowLfo = makeLfo(0.07, 0, this.sandLowGain.gain);
+
+    // ── 常駐環境 1：遺跡低鳴（遙遠地層與巨型結構的低頻嗡鳴） ──────────
+    const rumbleSrc = makeNoiseLoop(0.32);
+    const rumbleLp = ctx.createBiquadFilter();
+    rumbleLp.type = 'lowpass';
+    rumbleLp.frequency.value = 74;
+    rumbleLp.Q.value = 1.15;
+    this.rumbleGain = ctx.createGain();
+    this.rumbleGain.gain.value = 0;
+    rumbleSrc.connect(rumbleLp);
+    rumbleLp.connect(this.rumbleGain);
+    this.rumbleGain.connect(ambience);
+    this._rumbleLfo = makeLfo(0.06, 0, this.rumbleGain.gain);
+
+    // 低頻次聲：三顆微微失諧的正弦波，讓低鳴有「地面在呼吸」的厚度
+    this.rumbleOscGain = ctx.createGain();
+    this.rumbleOscGain.gain.value = 0;
+    this.rumbleOscGain.connect(ambience);
+    for (const [freq, level, rate] of [[41.2, 0.5, 0.13], [54.7, 0.34, 0.09], [67.3, 0.16, 0.17]]) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      const g = ctx.createGain();
+      g.gain.value = level;
+      osc.connect(g);
+      g.connect(this.rumbleOscGain);
+      osc.start();
+      makeLfo(rate, 0.16 * level, g.gain);
+    }
+    this._rumbleOscLfo = makeLfo(0.045, 0, this.rumbleOscGain.gain);
+
+    // ── 常駐環境 2：火焰燃燒（遠處火堆的悶燒、嘶嘶聲與隨機爆裂） ──────
+    const fireSrc = makeNoiseLoop(1.25);
+    const fireBp = ctx.createBiquadFilter();
+    fireBp.type = 'bandpass';
+    fireBp.frequency.value = 470;
+    fireBp.Q.value = 0.55;
+    const fireLp = ctx.createBiquadFilter();
+    fireLp.type = 'lowpass';
+    fireLp.frequency.value = 2100;
+    this.fireGain = ctx.createGain();
+    this.fireGain.gain.value = 0;
+    fireSrc.connect(fireBp);
+    fireBp.connect(fireLp);
+    fireLp.connect(this.fireGain);
+    this.fireGain.connect(ambience);
+    this._fireLfo = makeLfo(7.3, 0, this.fireGain.gain);
+
+    const emberSrc = makeNoiseLoop(0.8);
+    const emberLp = ctx.createBiquadFilter();
+    emberLp.type = 'lowpass';
+    emberLp.frequency.value = 190;
+    emberLp.Q.value = 0.8;
+    this.emberGain = ctx.createGain();
+    this.emberGain.gain.value = 0;
+    emberSrc.connect(emberLp);
+    emberLp.connect(this.emberGain);
+    this.emberGain.connect(ambience);
+    this._emberLfo = makeLfo(1.1, 0, this.emberGain.gain);
+
+    const sizzleSrc = makeNoiseLoop(2.15);
+    const sizzleHp = ctx.createBiquadFilter();
+    sizzleHp.type = 'highpass';
+    sizzleHp.frequency.value = 3200;
+    sizzleHp.Q.value = 0.5;
+    this.fireSizzleGain = ctx.createGain();
+    this.fireSizzleGain.gain.value = 0;
+    sizzleSrc.connect(sizzleHp);
+    sizzleHp.connect(this.fireSizzleGain);
+    this.fireSizzleGain.connect(ambience);
+    this._fireSizzleLfo = makeLfo(11.2, 0, this.fireSizzleGain.gain);
+
+    // ── 常駐環境 3：電弧／漏電（低頻電流嗡鳴，定時再爆出高壓電弧） ──────
+    this.arcHumGain = ctx.createGain();
+    this.arcHumGain.gain.value = 0;
+    this.arcHumGain.connect(ambience);
+    for (const [freq, type, level] of [[50, 'sawtooth', 0.55], [100, 'triangle', 0.28], [150, 'sine', 0.1]]) {
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.value = freq;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 1150 + freq * 6;
+      bp.Q.value = 0.9;
+      const g = ctx.createGain();
+      g.gain.value = level;
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(this.arcHumGain);
+      osc.start();
+    }
+    this._arcHumLfo = makeLfo(0.41, 0, this.arcHumGain.gain);
+    this._arcHumFlicker = makeLfo(6.7, 0, this.arcHumGain.gain);
+  }
+
+  /** main.js 可依場景事件調整常駐環境層（例如落石火堆變多時 fire 提高）。 */
+  setEnvironment({ rumble, fire, arc } = {}) {
+    if (rumble !== undefined) this.envTarget.rumble = Math.max(0, Math.min(2.5, rumble));
+    if (fire !== undefined) this.envTarget.fire = Math.max(0, Math.min(2.5, fire));
+    if (arc !== undefined) this.envTarget.arc = Math.max(0, Math.min(2.5, arc));
   }
 
   /** 由 main.js 每幀傳入 weather.state，記下目標強度。 */
@@ -264,9 +369,95 @@ export class CreatureSound {
     this.weatherTarget.wind = Math.min(1, sand * 1.0 + rain * rainWind);
     this.weatherTarget.sand = sand;
     this.weatherTarget.amber = Math.max(0, Math.min(1, state.amber ?? 0));
+    this.weatherTarget.storm = Math.max(0, Math.min(1.4, (state.stormActivity ?? 0) / 5.5));
   }
 
-  /** 平順更新天氣環境音；每 0.12 秒才寫一次 AudioParam。 */
+  /** 短促的環境火焰爆裂聲：細小「嗶啵」與偶爾較大的爆開。 */
+  _envFireCrackle(power = 1) {
+    if (!this.enabled || !this.context) return;
+    const pan = (Math.random() - 0.5) * 1.7;
+    const big = Math.random() < 0.16;
+    this._noiseVoice({
+      duration: big ? 0.06 + Math.random() * 0.08 : 0.012 + Math.random() * 0.032,
+      volume: (big ? 0.022 + Math.random() * 0.014 : 0.006 + Math.random() * 0.01) * power,
+      delay: Math.random() * 0.06,
+      attack: 0.002,
+      filterType: 'bandpass',
+      frequency: 800 + Math.random() * 2300,
+      q: big ? 1.4 : 2.4,
+      wet: 0.18,
+      pan,
+    });
+    if (big) {
+      this._noiseVoice({
+        duration: 0.05 + Math.random() * 0.05,
+        volume: 0.016 * power,
+        delay: 0.02 + Math.random() * 0.05,
+        attack: 0.002,
+        filterType: 'lowpass',
+        frequency: 320,
+        q: 0.8,
+        wet: 0.12,
+        pan: pan * 0.6,
+      });
+    }
+  }
+
+  /** 高壓電弧爆裂：數個極短的高頻「啪滋」+ 下滑鋸齒放電 + 低頻悶震。 */
+  _envArcBurst(power = 1, baseDelay = 0) {
+    if (!this.enabled || !this.context) return;
+    const pan = (Math.random() - 0.5) * 1.4;
+    const delay = baseDelay + Math.random() * 0.08;
+    const snaps = 2 + Math.floor(Math.random() * 3);
+    let cursor = delay;
+    for (let i = 0; i < snaps; i++) {
+      this._noiseVoice({
+        duration: 0.014 + Math.random() * 0.05,
+        volume: (0.007 + Math.random() * 0.013) * power,
+        delay: cursor,
+        attack: 0.002,
+        filterType: i % 2 === 0 ? 'highpass' : 'bandpass',
+        frequency: 2600 + Math.random() * 4300,
+        q: 1.1,
+        wet: 0.34,
+        pan: Math.max(-1, Math.min(1, pan + (Math.random() - 0.5) * 0.5)),
+      });
+      cursor += 0.02 + Math.random() * 0.055;
+    }
+    this._tone({
+      frequency: 220 + Math.random() * 540,
+      endFrequency: 70 + Math.random() * 130,
+      duration: 0.06 + Math.random() * 0.1,
+      volume: 0.0065 * power,
+      type: 'sawtooth',
+      filter: 2600,
+      filterEnd: 480,
+      attack: 0.003,
+      delay,
+      wet: 0.3,
+      pan,
+    });
+    this._tone({
+      frequency: 58,
+      endFrequency: 42,
+      duration: 0.14 + Math.random() * 0.06,
+      volume: 0.012 * power,
+      type: 'sine',
+      filter: 180,
+      attack: 0.004,
+      delay,
+      wet: 0.12,
+      pan: pan * 0.5,
+    });
+  }
+
+  /** 主動觸發一次電弧聲（例如生物放電或雷擊鄰近時），回傳實際排程延遲。 */
+  arc(power = 1, delay = 0) {
+    if (!this.enabled) return;
+    this._envArcBurst(Math.max(0.2, Math.min(2, power)), delay);
+  }
+
+  /** 平順更新天氣與常駐環境音；每 0.12 秒才寫一次 AudioParam。 */
   _updateAmbience(dt) {
     if (!this.ambience) return;
     const k = 1 - Math.exp(-Math.min(dt, 0.1) * 1.6);
@@ -275,6 +466,23 @@ export class CreatureSound {
     this._curWind += (t.wind - this._curWind) * k;
     this._curSand += (t.sand - this._curSand) * k;
     this._curAmber += (t.amber - this._curAmber) * k;
+
+    // 常駐環境的隨機事件：火焰爆裂與電弧放電（與 0.12 秒的音量更新分開計時）
+    this._envCrackleTimer -= dt * (0.55 + this.envTarget.fire * 0.75);
+    if (this._envCrackleTimer <= 0) {
+      this._envCrackleTimer = 0.16 + Math.random() * (this.envTarget.fire > 1.35 ? 0.42 : 0.95);
+      this._envFireCrackle(Math.min(1.6, this.envTarget.fire));
+    }
+    const storm = t.storm || 0;
+    this._envArcTimer -= dt * (0.55 + this.envTarget.arc * 0.55 + storm * 0.85);
+    if (this._envArcTimer <= 0) {
+      this._envArcTimer = 2.6 + Math.random() * 5.8;
+      const power = (0.6 + Math.random() * 0.6) * Math.min(1.5, this.envTarget.arc);
+      this._envArcBurst(power);
+      if (Math.random() < 0.25 + storm * 0.2) {
+        this._envArcBurst(power * 0.7, 0.16 + Math.random() * 0.22);
+      }
+    }
 
     this._ambTimer -= dt;
     if (this._ambTimer > 0) return;
@@ -295,12 +503,28 @@ export class CreatureSound {
     const sandBase = this._curSand * 0.045;
     const sandLowBase = this._curSand * 0.075;
 
+    // 常駐環境層：低鳴、火焰、電流嗡鳴（跟著天氣稍微起伏）
+    const env = this.envTarget;
+    const rumbleBase = (0.052 + this._curSand * 0.03 + storm * 0.025) * env.rumble;
+    const rumbleOscBase = (0.032 + storm * 0.012) * env.rumble;
+    const fireBase = 0.03 * env.fire * (1 - this._curRain * 0.25);
+    const emberBase = 0.018 * env.fire * (1 - this._curRain * 0.3);
+    const sizzleBase = 0.0052 * env.fire;
+    const arcHumBase = (0.0042 + storm * 0.0045) * env.arc;
+
     setGain(this.rainGain, rainBase);
     setGain(this.rainBodyGain, rainBodyBase);
     setGain(this.amberGain, amberBase);
     setGain(this.windGain, windBase);
     setGain(this.sandGain, sandBase);
     setGain(this.sandLowGain, sandLowBase);
+
+    setGain(this.rumbleGain, rumbleBase);
+    setGain(this.rumbleOscGain, rumbleOscBase);
+    setGain(this.fireGain, fireBase);
+    setGain(this.emberGain, emberBase);
+    setGain(this.fireSizzleGain, sizzleBase);
+    setGain(this.arcHumGain, arcHumBase);
 
     // 陣風與雨勢的起伏幅度跟著各層音量縮放，沒雨時不會自己響
     setGain(this._rainLfo.g, rainBase * 0.22);
@@ -309,6 +533,15 @@ export class CreatureSound {
     setGain(this._windLfo.g, windBase * 0.38);
     setGain(this._sandLfo.g, sandBase * 0.4);
     setGain(this._sandLowLfo.g, sandLowBase * 0.42);
+
+    // 火焰晃動與低鳴呼吸的幅度
+    setGain(this._rumbleLfo.g, rumbleBase * 0.35);
+    setGain(this._rumbleOscLfo.g, rumbleOscBase * 0.4);
+    setGain(this._fireLfo.g, fireBase * 0.38);
+    setGain(this._emberLfo.g, emberBase * 0.35);
+    setGain(this._fireSizzleLfo.g, sizzleBase * 0.5);
+    setGain(this._arcHumLfo.g, arcHumBase * 0.4);
+    setGain(this._arcHumFlicker.g, arcHumBase * 0.55);
   }
 
   /**
@@ -982,1229 +1215,516 @@ export class CreatureSound {
     this._metal({ base: 780, duration: 0.08, volume: 0.006, delay: 0.05, wet: 0.1, pan });
   }
 
+  // ── 長笛音色核心：所有生物聲音都是悠長、空靈的長笛 ─────────────────
+  /**
+   * 合成單音長笛：
+   *   - 正弦主音 + 少量三角波泛音，笛聲圓潤不刺耳
+   *   - 低通濾波隨滑音移動，去掉生硬的電子高頻
+   *   - 帶通「氣息噪音」模擬吹氣聲，慢起音、長尾音
+   *   - 輕微顫音在音頭之後才慢慢浮現，像真的吹奏長音
+   *   - 大量送往空間殘響（wet），營造空曠廢墟裡的悠長回音
+   */
+  _flute({
+    frequency = 392,
+    endFrequency = null,
+    duration = 1.6,
+    volume = 0.026,
+    delay = 0,
+    attack = 0.18,
+    wet = 0.72,
+    pan = 0,
+    breath = 0.18,
+    vibratoRate = 4.6,
+    vibratoDepth = null,
+    harmonic = 0.26,
+    detune = 0,
+    bend = 0.05,
+  } = {}) {
+    if (!this.enabled || !this.context) return;
+    const ctx = this.context;
+    const start = ctx.currentTime + Math.max(0, delay);
+    const f0 = Math.max(40, frequency);
+    const f1 = Math.max(40, endFrequency ?? f0);
+    const dur = Math.max(0.18, duration);
+    const a = Math.min(Math.max(0.02, attack), dur * 0.42);
+    const v = Math.max(0.0008, volume);
+
+    const out = ctx.createGain();
+    out.gain.value = 1;
+    this._out(out, { wet, pan });
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.linearRampToValueAtTime(v, start + a);
+    env.gain.linearRampToValueAtTime(v * 0.86, start + Math.min(dur * 0.62, a + dur * 0.37));
+    env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+    env.connect(out);
+
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = 'lowpass';
+    toneFilter.frequency.setValueAtTime(Math.min(7000, f0 * 6.2), start);
+    toneFilter.frequency.exponentialRampToValueAtTime(
+      Math.min(7000, Math.max(500, f1 * 6.2)),
+      start + dur
+    );
+    toneFilter.Q.value = 0.7;
+    toneFilter.connect(env);
+
+    const onset = start + Math.min(0.13, Math.max(0.03, a * 0.75));
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(f0 * (1 - bend), start);
+    osc.frequency.exponentialRampToValueAtTime(f0, onset);
+    if (Math.abs(f1 - f0) > 0.5) {
+      osc.frequency.exponentialRampToValueAtTime(f1, start + dur * 0.9);
+    }
+    if (detune) osc.detune.value = detune;
+    const mainGain = ctx.createGain();
+    mainGain.gain.value = 0.84;
+    osc.connect(mainGain);
+    mainGain.connect(toneFilter);
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.detune.value = 5 + detune * 0.5;
+    osc2.frequency.setValueAtTime(f0 * (1 - bend), start);
+    osc2.frequency.exponentialRampToValueAtTime(f0, onset);
+    if (Math.abs(f1 - f0) > 0.5) {
+      osc2.frequency.exponentialRampToValueAtTime(f1, start + dur * 0.9);
+    }
+    const harmGain = ctx.createGain();
+    harmGain.gain.value = harmonic * 0.5;
+    osc2.connect(harmGain);
+    harmGain.connect(toneFilter);
+
+    const depth = vibratoDepth ?? Math.max(0.7, f0 * 0.0034);
+    if (vibratoRate > 0 && depth > 0) {
+      const lfo = ctx.createOscillator();
+      lfo.type = 'sine';
+      lfo.frequency.value = vibratoRate;
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.setValueAtTime(0.0001, start);
+      lfoGain.gain.linearRampToValueAtTime(depth, start + Math.min(dur * 0.55, 0.58));
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.frequency);
+      lfoGain.connect(osc2.frequency);
+      lfo.start(start);
+      lfo.stop(start + dur + 0.05);
+    }
+
+    if (breath > 0) {
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      noise.loop = true;
+      const band = ctx.createBiquadFilter();
+      band.type = 'bandpass';
+      band.frequency.setValueAtTime(Math.min(6000, f0 * 2.1), start);
+      band.frequency.exponentialRampToValueAtTime(
+        Math.min(6000, Math.max(200, f1 * 2.1)),
+        start + dur
+      );
+      band.Q.value = 0.85;
+      const nGain = ctx.createGain();
+      const nv = v * breath * 0.58;
+      nGain.gain.setValueAtTime(0.0001, start);
+      nGain.gain.linearRampToValueAtTime(nv, start + Math.min(0.09, a * 0.6 + 0.03));
+      nGain.gain.exponentialRampToValueAtTime(0.0001, start + Math.min(dur, dur * 0.74 + 0.2));
+      noise.connect(band);
+      band.connect(nGain);
+      nGain.connect(out);
+      noise.start(start);
+      noise.stop(start + dur + 0.06);
+    }
+
+    osc.start(start);
+    osc.stop(start + dur + 0.08);
+    osc2.start(start);
+    osc2.stop(start + dur + 0.08);
+  }
+
+  /** 一組長笛和弦：音符錯開一點點、左右分散，像遠方好幾支長笛一起吹。 */
+  _fluteChord(notes, {
+    spread = 0.09,
+    duration = 2.4,
+    volume = 0.016,
+    panSpread = 0.55,
+    delay = 0,
+    attack = 0.3,
+    wet = 0.82,
+    breath = 0.22,
+    vibratoRate = 4.6,
+  } = {}) {
+    if (!this.enabled) return;
+    const n = Math.max(1, notes.length);
+    for (let i = 0; i < n; i++) {
+      const t = n === 1 ? 0.5 : i / (n - 1);
+      this._flute({
+        frequency: notes[i],
+        volume: volume * (1 - t * 0.24),
+        duration: duration * (1 - t * 0.14),
+        delay: delay + i * spread,
+        pan: (t - 0.5) * 2 * panSpread,
+        attack: attack + i * 0.02,
+        wet,
+        breath,
+        vibratoRate: vibratoRate + i * 0.13,
+        harmonic: 0.24,
+        detune: (i % 2 === 0 ? -1 : 1) * 3,
+      });
+    }
+  }
+
+  /** 背景小個體偶爾發出的長笛呼喚：高音域、很輕、帶大量空間感。 */
+  lifeVoice({ pitch = 1, pan = 0, size = 0.6 } = {}) {
+    if (!this.enabled) return;
+    const scale = [1, 1.125, 1.25, 1.5, 1.667, 2];
+    const base = 329.63 * scale[Math.floor(Math.random() * scale.length)] * pitch;
+    const vol = 0.0048 + Math.min(0.6, size) * 0.008;
+    this._flute({
+      frequency: base,
+      endFrequency: base * (0.94 + Math.random() * 0.09),
+      duration: 1.6 + Math.random() * 1.2,
+      volume: vol,
+      attack: 0.3,
+      breath: 0.34,
+      wet: 0.9,
+      pan,
+      harmonic: 0.2,
+    });
+    if (Math.random() < 0.45) {
+      this._flute({
+        frequency: base * (Math.random() < 0.5 ? 1.5 : 1.335),
+        duration: 1.2 + Math.random() * 0.9,
+        volume: vol * 0.65,
+        delay: 0.3 + Math.random() * 0.4,
+        attack: 0.34,
+        breath: 0.3,
+        wet: 0.95,
+        pan: -pan * 0.7,
+        harmonic: 0.18,
+      });
+    }
+  }
+
   // ── 每幀更新 ────────────────────────────────────────────────────────
   update(dt) {
     if (!this.enabled) return;
     this._updateAmbience(dt);
 
-    // 冬眠時的心跳：慢、低、帶一點金屬瓣膜聲；
-    // 每次心跳之間再補一顆很高、很輕的冰晶凝結聲，讓冬眠維持「結冰」的聽覺。
+    // 冬眠時：不再有心跳或冰晶，改成每隔幾秒一口低沉悠長的笛音，
+    // 像地底深處傳來、幾乎被雪吸收的長笛長音。
     if (this.dormant) {
       this.heartTimer -= dt;
       if (this.heartTimer <= 0) {
-        this.heartTimer = 2.4 + Math.random() * 0.6;
-        this._heartbeat();
-        this._crystal({
-          base: 2200 + Math.random() * 2400,
-          duration: 0.28 + Math.random() * 0.42,
-          volume: 0.003 + Math.random() * 0.0028,
-          delay: 0.25 + Math.random() * 0.6,
-          wet: 0.68,
-          pan: (Math.random() - 0.5) * 1.2,
+        this.heartTimer = 3.6 + Math.random() * 1.6;
+        const root = [98, 110, 130.81, 146.83][Math.floor(Math.random() * 4)];
+        const pan = (Math.random() - 0.5) * 0.5;
+        this._flute({
+          frequency: root,
+          duration: 3.4,
+          volume: 0.018,
+          attack: 1.0,
+          breath: 0.34,
+          wet: 0.9,
+          vibratoRate: 3.4,
+          pan,
         });
-        if (Math.random() < 0.45) {
-          this._noiseVoice({
-            duration: 0.16,
-            volume: 0.0045,
-            attack: 0.01,
-            filterType: 'highpass',
-            frequency: 4200,
-            q: 0.8,
-            delay: 0.35 + Math.random() * 0.5,
-            wet: 0.5,
-            pan: (Math.random() - 0.5) * 0.9,
-          });
-        }
+        this._flute({
+          frequency: root * 3,
+          endFrequency: root * 3 * 0.97,
+          duration: 2.4 + Math.random() * 0.8,
+          volume: 0.0055,
+          delay: 0.4 + Math.random() * 0.5,
+          attack: 0.8,
+          breath: 0.28,
+          wet: 0.95,
+          pan: -pan * 0.8,
+        });
       }
     }
   }
 
-  // ── 生物動作 ────────────────────────────────────────────────────────
+  // ── 生物動作：全部以長笛音色呈現 ──────────────────────────────────
+  /** 移動：輕盈的滑步與延遲回音，像邊走邊哼著斷續的笛音。 */
   move(dt, speed) {
     if (!this.enabled || speed < 0.25) return;
     this.walkTimer -= dt;
     if (this.walkTimer > 0) return;
-    this.walkTimer = 0.46 + Math.random() * 0.16;
-
-    const pan = (Math.random() - 0.5) * 0.35;
-
-    // 膠質落步：厚低音 + 濕黏噪音。
-    this._tone({
-      frequency: 78,
-      endFrequency: 54,
-      duration: 0.28,
-      volume: 0.07,
-      type: 'triangle',
-      filter: 240,
-      wet: 0.12,
+    this.walkTimer = 1.25 + Math.random() * 0.95;
+    const scale = [1, 1.125, 1.25, 1.5, 1.335, 1.667];
+    this._moveStep = ((this._moveStep || 0) + 1) % scale.length;
+    const base = 261.63 * scale[this._moveStep];
+    const pan = (Math.random() - 0.5) * 0.4;
+    const vol = 0.01 + Math.min(0.55, speed * 0.09) * 0.018;
+    this._flute({
+      frequency: base,
+      endFrequency: base * 1.059,
+      duration: 1.45 + Math.random() * 0.65,
+      volume: vol,
+      attack: 0.3,
+      breath: 0.3,
+      wet: 0.82,
       pan,
-    });
-    this._tone({
-      frequency: 112,
-      endFrequency: 82,
-      duration: 0.23,
-      volume: 0.034,
-      type: 'sine',
-      delay: 0.015,
-      filter: 330,
-      wet: 0.14,
-      pan,
-    });
-    this._noiseVoice({
-      duration: 0.16,
-      volume: 0.011,
-      attack: 0.005,
-      filterType: 'bandpass',
-      frequency: 700,
-      endFrequency: 300,
-      q: 2.2,
-      wet: 0.12,
-      pan,
-    });
-
-    // 體內的齒輪與電流細節，只留一點點在尾端。
-    this._metal({
-      base: 1400 + Math.random() * 600,
-      duration: 0.09,
-      volume: 0.005 + Math.random() * 0.003,
-      delay: 0.045,
-      wet: 0.12,
-      pan: pan * 0.6,
     });
     if (Math.random() < 0.45) {
-      this._electricTick(0.004, pan * 0.8);
+      this._flute({
+        frequency: base * 1.5,
+        duration: 1.0 + Math.random() * 0.4,
+        volume: vol * 0.48,
+        delay: 0.22,
+        attack: 0.26,
+        breath: 0.26,
+        wet: 0.9,
+        pan: -pan,
+      });
     }
   }
 
-  /** 捕獵狀態機的聲音：每個 phase 一組有前後層次的音效。 */
+  /** 捕獵：吸引→托拽→壓縮→電擊→吸食→回神，每個階段都是不同表情的笛聲。 */
   hunt(phase) {
     if (!this.enabled) return;
-
     if (phase === 'attract') {
-      // 空靈誘引：慢起的和聲 + 上升泛音 + 反向吸氣噪音。
-      this._choir({
-        notes: [220, 277.18, 329.63, 440],
-        duration: 2.6,
-        volume: 0.024,
-        wet: 0.7,
-        attack: 0.5,
-      });
-      this._tone({
-        frequency: 240,
-        endFrequency: 392,
-        duration: 1.7,
-        volume: 0.04,
-        type: 'sine',
-        filter: 1500,
-        wet: 0.6,
-      });
-      this._tone({
-        frequency: 360,
-        endFrequency: 587,
-        duration: 1.9,
-        volume: 0.022,
-        type: 'sine',
-        delay: 0.15,
-        filter: 2000,
-        wet: 0.65,
-      });
-      this._noiseVoice({
-        duration: 1.9,
-        volume: 0.008,
-        attack: 1.2,
-        filterType: 'bandpass',
-        frequency: 800,
-        endFrequency: 2400,
-        q: 2.6,
-        wet: 0.8,
-      });
-      this._metal({ base: 1600, duration: 0.3, volume: 0.006, delay: 0.8, wet: 0.6, pan: 0.2 });
+      // 誘引：長音和聲慢慢張開，高音笛往上滑，像在吹奏召喚曲
+      this._fluteChord([220, 329.63, 440], { duration: 2.9, volume: 0.013, spread: 0.16, attack: 0.45, breath: 0.26 });
+      this._flute({ frequency: 392, endFrequency: 523.25, duration: 1.9, volume: 0.026, attack: 0.34, breath: 0.32, wet: 0.78 });
+      this._flute({ frequency: 783.99, endFrequency: 880, duration: 1.6, volume: 0.008, delay: 0.45, attack: 0.4, breath: 0.28, wet: 0.92, pan: 0.3 });
     } else if (phase === 'drag') {
-      // 牽引：低沉張力 + 齒輪摩擦 + 金屬棘輪。
-      this._tone({
-        frequency: 112,
-        endFrequency: 62,
-        duration: 1.5,
-        volume: 0.075,
-        type: 'triangle',
-        filter: 340,
-        wet: 0.2,
-      });
-      this._tone({
-        frequency: 168,
-        endFrequency: 104,
-        duration: 1.3,
-        volume: 0.038,
-        type: 'sine',
-        delay: 0.05,
-        filter: 520,
-        wet: 0.25,
-      });
-      this._noiseVoice({
-        duration: 1.3,
-        volume: 0.012,
-        attack: 0.15,
-        filterType: 'bandpass',
-        frequency: 900,
-        endFrequency: 380,
-        q: 1.4,
-        wet: 0.3,
-      });
-      this._ratchet({
-        count: 10,
-        interval: 0.11,
-        base: 1100,
-        volume: 0.008,
-        delay: 0.1,
-        wet: 0.3,
-        pan: -0.15,
-        spread: 0.5,
-      });
-      this._tone({
-        frequency: 700,
-        endFrequency: 420,
-        duration: 1.0,
-        volume: 0.008,
-        type: 'sawtooth',
-        filter: 1400,
-        wet: 0.3,
-        pan: 0.2,
-      });
+      // 托拽：下滑的長笛帶著緊繃氣息
+      this._flute({ frequency: 329.63, endFrequency: 246.94, duration: 1.45, volume: 0.028, attack: 0.12, breath: 0.32, wet: 0.68 });
+      this._flute({ frequency: 164.81, endFrequency: 130.81, duration: 1.55, volume: 0.02, delay: 0.08, attack: 0.2, breath: 0.26, wet: 0.8, pan: -0.25 });
     } else if (phase === 'compress') {
-      // 壓縮：低頻收緊 + 伺服馬達升頻 + 加速的棘輪。
-      this._tone({
-        frequency: 92,
-        endFrequency: 44,
-        duration: 0.7,
-        volume: 0.1,
-        type: 'triangle',
-        filter: 260,
-        wet: 0.15,
-      });
-      this._tone({
-        frequency: 220,
-        endFrequency: 880,
-        duration: 0.55,
-        volume: 0.028,
-        type: 'sawtooth',
-        filter: 1800,
-        wet: 0.3,
-        pan: 0.1,
-      });
-      this._ratchet({
-        count: 8,
-        interval: 0.055,
-        base: 1600,
-        volume: 0.012,
-        wet: 0.25,
-        spread: 0.4,
-      });
-      this._noiseVoice({
-        duration: 0.55,
-        volume: 0.016,
-        attack: 0.2,
-        filterType: 'bandpass',
-        frequency: 500,
-        endFrequency: 1200,
-        q: 2.0,
-        wet: 0.25,
-      });
+      // 壓縮：短促而壓力升高的上滑笛音，越收越緊
+      this._flute({ frequency: 246.94, endFrequency: 392, duration: 0.72, volume: 0.03, attack: 0.06, breath: 0.3, wet: 0.6, vibratoRate: 6.2 });
+      this._flute({ frequency: 369.99, endFrequency: 587.33, duration: 0.62, volume: 0.015, delay: 0.05, attack: 0.08, breath: 0.3, wet: 0.72, pan: 0.25 });
     } else if (phase === 'shock') {
-      // 電擊命中：電弧 + 低頻爆擊 + 金屬炸裂 + 被電到的尖叫。
-      this._zap({ duration: 0.34, volume: 0.075, wet: 0.3 });
-      this._tone({
-        frequency: 130,
-        endFrequency: 38,
-        duration: 0.7,
-        volume: 0.12,
-        type: 'triangle',
-        filter: 220,
-        wet: 0.2,
-      });
-      this._metal({ base: 220, duration: 0.7, volume: 0.03, wet: 0.35, pan: -0.2 });
-      this._metal({ base: 1500, duration: 0.3, volume: 0.016, delay: 0.02, wet: 0.4, pan: 0.25 });
-      this._formant({
-        f0: 300,
-        f0Mid: 980,
-        f0End: 240,
-        duration: 0.75,
-        volume: 0.045,
-        formants: [[850, 1], [1500, 0.7], [2900, 0.45]],
-        vibratoRate: 9,
-        vibratoDepth: 30,
-        breath: 0.3,
-        wet: 0.5,
-        pan: 0.2,
-        attack: 0.03,
-      });
+      // 命中：高音笛一閃加上低音笛撐底，量體大但仍然是笛聲
+      this._flute({ frequency: 783.99, endFrequency: 1046.5, duration: 0.35, volume: 0.042, attack: 0.025, breath: 0.4, wet: 0.6, pan: 0.2 });
+      this._flute({ frequency: 98, endFrequency: 65.41, duration: 0.75, volume: 0.055, attack: 0.03, breath: 0.3, wet: 0.45 });
+      this._fluteChord([261.63, 392, 523.25], { duration: 1.25, volume: 0.016, spread: 0.05, attack: 0.04, breath: 0.28 });
     } else if (phase === 'absorb') {
-      // 吸食：向上收束的低頻 + 把空氣吸進去的噪音 + 空靈和聲。
-      this._tone({
-        frequency: 180,
-        endFrequency: 300,
-        duration: 0.85,
-        volume: 0.05,
-        type: 'triangle',
-        filter: 500,
-        wet: 0.25,
-      });
-      this._noiseVoice({
-        duration: 0.9,
-        volume: 0.02,
-        attack: 0.1,
-        filterType: 'lowpass',
-        frequency: 1400,
-        endFrequency: 200,
-        q: 1.2,
-        wet: 0.25,
-      });
-      this._choir({
-        notes: [146.83, 220, 293.66],
-        duration: 1.2,
-        volume: 0.012,
-        wet: 0.7,
-        attack: 0.1,
-      });
-      this._metal({ base: 900, duration: 0.2, volume: 0.006, delay: 0.2, wet: 0.3 });
+      // 吸食：和聲往上收束、氣息變深，像把能量吸進笛管裡
+      this._flute({ frequency: 130.81, endFrequency: 196, duration: 1.45, volume: 0.03, attack: 0.16, breath: 0.34, wet: 0.7 });
+      this._flute({ frequency: 293.66, endFrequency: 440, duration: 1.3, volume: 0.02, delay: 0.12, attack: 0.2, breath: 0.32, wet: 0.82, pan: 0.25 });
+      this._fluteChord([146.83, 220, 293.66, 369.99], { duration: 1.7, volume: 0.01, spread: 0.1, attack: 0.25, breath: 0.3 });
     } else if (phase === 'recover') {
-      // 回神：下降的柔音與慢慢散去的氣音。
-      this._tone({
-        frequency: 330,
-        endFrequency: 262,
-        duration: 1.1,
-        volume: 0.018,
-        type: 'sine',
-        filter: 1200,
-        wet: 0.6,
-      });
-      this._noiseVoice({
-        duration: 1.0,
-        volume: 0.006,
-        attack: 0.2,
-        filterType: 'bandpass',
-        frequency: 1200,
-        endFrequency: 600,
-        q: 1.5,
-        wet: 0.6,
-      });
+      // 回神：一口放鬆的下行長笛
+      this._flute({ frequency: 329.63, endFrequency: 261.63, duration: 1.25, volume: 0.018, attack: 0.18, breath: 0.26, wet: 0.82 });
+      this._flute({ frequency: 523.25, endFrequency: 392, duration: 1.1, volume: 0.008, delay: 0.18, attack: 0.25, breath: 0.24, wet: 0.9, pan: -0.25 });
     }
   }
 
-  /** 冬眠：enter 是收緊下沉，exit 是撐開甦醒。 */
+  /** 冬眠：enter 是慢慢沉入地底的長笛，exit 是甦醒上揚的笛音。 */
   hibernate(mode) {
     if (!this.enabled) return;
-
     if (mode === 'enter') {
       this.dormant = true;
-      this.heartTimer = 1.6;
-
-      // 身體沉入地底：只剩一層很輕的低頻下沉，不再壓過結冰聲。
-      this._tone({
-        frequency: 118,
-        endFrequency: 42,
-        duration: 1.7,
-        volume: 0.05,
-        type: 'triangle',
-        filter: 220,
-        wet: 0.22,
-      });
-      this._tone({
-        frequency: 210,
-        endFrequency: 70,
-        duration: 1.4,
-        volume: 0.018,
-        type: 'sine',
-        delay: 0.08,
-        filter: 360,
-        wet: 0.35,
-      });
-
-      // 結冰主音：一顆顆往上爬升的水晶鐘音（C6→E6→G6→C7→E7），
-      // 像水分子一層一層凍成晶格，越往後越亮、越細。
-      const crystalNotes = [1046.5, 1318.51, 1567.98, 2093.0, 2637.02];
-      for (let i = 0; i < crystalNotes.length; i++) {
-        const f = crystalNotes[i];
-        this._crystal({
-          base: f,
-          duration: 1.25 + i * 0.14,
-          volume: 0.017 * (1 - i * 0.1),
-          delay: 0.06 + i * 0.11,
-          wet: 0.58,
-          pan: i % 2 === 0 ? -0.28 : 0.28,
-        });
-        this._crystal({
-          base: f * 1.5,
-          duration: 0.9 + i * 0.1,
-          volume: 0.008 * (1 - i * 0.1),
-          delay: 0.12 + i * 0.11,
-          wet: 0.65,
-          pan: i % 2 === 0 ? 0.3 : -0.3,
+      this.heartTimer = 2.2;
+      this._flute({ frequency: 196, endFrequency: 110, duration: 2.6, volume: 0.035, attack: 0.4, breath: 0.34, wet: 0.85, vibratoRate: 3.6 });
+      this._flute({ frequency: 440, endFrequency: 329.63, duration: 2.2, volume: 0.012, delay: 0.18, attack: 0.5, breath: 0.32, wet: 0.92, pan: -0.3 });
+      const crystals = [783.99, 987.77, 1174.66, 1567.98];
+      for (let i = 0; i < crystals.length; i++) {
+        this._flute({
+          frequency: crystals[i],
+          duration: 1.9 + i * 0.2,
+          volume: 0.0065 * (1 - i * 0.12),
+          delay: 0.15 + i * 0.2,
+          attack: 0.28,
+          breath: 0.4,
+          wet: 0.92,
+          pan: i % 2 === 0 ? -0.32 : 0.32,
         });
       }
-
-      // 冰霜沿著表面蔓延：高頻噪音由中往高掃，像結霜的細沙聲。
-      this._noiseVoice({
-        duration: 1.8,
-        volume: 0.019,
-        attack: 0.55,
-        filterType: 'bandpass',
-        frequency: 2200,
-        endFrequency: 6800,
-        q: 1.4,
-        wet: 0.5,
-      });
-      this._noiseVoice({
-        duration: 0.65,
-        volume: 0.011,
-        attack: 0.02,
-        filterType: 'highpass',
-        frequency: 5200,
-        q: 0.8,
-        wet: 0.4,
-        pan: 0.1,
-      });
-
-      // 一連串細小的冰晶凝結「叮、叮」聲，節奏不規則才像自然結冰。
-      for (let i = 0; i < 13; i++) {
-        const base = 2400 + Math.random() * 3400;
-        this._crystal({
-          base,
-          duration: 0.16 + Math.random() * 0.32,
-          volume: 0.0042 + Math.random() * 0.0042,
-          delay: 0.16 + i * 0.115 + Math.random() * 0.07,
-          wet: 0.55,
-          pan: (Math.random() - 0.5) * 1.2,
-        });
-      }
-
-      // 完全凍結時，一顆較厚的冰層共鳴，當作收尾。
-      this._crystal({
-        base: 523.25,
-        duration: 2.0,
-        volume: 0.014,
-        delay: 1.05,
-        wet: 0.72,
-        pan: 0,
-      });
-      this._tone({
-        frequency: 60,
-        endFrequency: 48,
-        duration: 1.9,
-        volume: 0.035,
-        type: 'sine',
-        filter: 200,
-        delay: 0.4,
-        wet: 0.3,
-      });
     } else if (mode === 'exit') {
       this.dormant = false;
-
-      // 甦醒：冰殼先出現裂紋，再嘩地碎開，最後吐出一口氣。
-      this._noiseVoice({
-        duration: 0.28,
-        volume: 0.022,
-        attack: 0.004,
-        filterType: 'highpass',
-        frequency: 3200,
-        q: 0.9,
-        wet: 0.4,
-      });
-      const shards = [2637.02, 2093.0, 1760.0, 1318.51, 987.77, 783.99];
-      for (let i = 0; i < shards.length; i++) {
-        this._crystal({
-          base: shards[i],
-          duration: 0.55 + i * 0.08,
-          volume: 0.013 * (1 - i * 0.08),
-          delay: 0.02 + i * 0.055,
-          wet: 0.55,
-          pan: i % 2 === 0 ? 0.3 : -0.3,
-        });
-      }
-      for (let i = 0; i < 8; i++) {
-        this._crystal({
-          base: 1800 + Math.random() * 3200,
-          duration: 0.1 + Math.random() * 0.22,
-          volume: 0.0045 + Math.random() * 0.004,
-          delay: 0.05 + i * 0.045 + Math.random() * 0.03,
-          wet: 0.45,
-          pan: (Math.random() - 0.5) * 1.4,
-        });
-      }
-      this._tone({
-        frequency: 46,
-        endFrequency: 108,
-        duration: 1.3,
-        volume: 0.055,
-        type: 'triangle',
-        filter: 300,
-        wet: 0.2,
-      });
-      this._tone({
-        frequency: 88,
-        endFrequency: 196,
-        duration: 1.1,
-        volume: 0.022,
-        type: 'sine',
-        delay: 0.1,
-        filter: 500,
-        wet: 0.3,
-      });
-      this._noiseVoice({
-        duration: 1.0,
-        volume: 0.014,
-        attack: 0.12,
-        filterType: 'bandpass',
-        frequency: 900,
-        endFrequency: 500,
-        q: 1.0,
-        wet: 0.45,
-      });
-      this._formant({
-        f0: 180,
-        f0Mid: 250,
-        f0End: 140,
-        duration: 0.75,
-        volume: 0.016,
-        formants: [[500, 1], [900, 0.6], [1800, 0.3]],
-        vibratoRate: 4,
-        vibratoDepth: 8,
-        breath: 0.5,
-        wet: 0.7,
-        attack: 0.08,
-      });
+      this._flute({ frequency: 130.81, endFrequency: 329.63, duration: 1.8, volume: 0.032, attack: 0.3, breath: 0.34, wet: 0.78 });
+      this._fluteChord([261.63, 392, 523.25], { duration: 2.4, volume: 0.014, spread: 0.1, attack: 0.25, breath: 0.28 });
+      this._flute({ frequency: 659.25, endFrequency: 783.99, duration: 1.3, volume: 0.01, delay: 0.35, attack: 0.25, breath: 0.3, wet: 0.9, pan: 0.28 });
     }
   }
 
-  /** 發波誘捕：enter 是綻放，exit 是收束。 */
+  /** 發波誘捕：enter 是展開的長笛和聲，exit 是慢慢收攏的下行笛音。 */
   attract(mode) {
     if (!this.enabled) return;
-
     if (mode === 'enter') {
       this.attracting = true;
       this.dormant = false;
-      this._choir({
-        notes: [261.63, 329.63, 392, 523.25],
-        duration: 2.0,
-        volume: 0.02,
-        wet: 0.75,
-        attack: 0.25,
-      });
-      this._tone({
-        frequency: 520,
-        endFrequency: 780,
-        duration: 1.0,
-        volume: 0.02,
-        type: 'sine',
-        filter: 2200,
-        wet: 0.7,
-      });
-      this._metal({ base: 1800, duration: 0.25, volume: 0.006, delay: 0.3, wet: 0.6, pan: 0.25 });
+      this._fluteChord([261.63, 329.63, 392, 523.25], { duration: 3.2, volume: 0.014, spread: 0.14, attack: 0.42, breath: 0.28 });
+      this._flute({ frequency: 523.25, endFrequency: 783.99, duration: 1.9, volume: 0.022, delay: 0.1, attack: 0.36, breath: 0.34, wet: 0.84 });
+      this._flute({ frequency: 1046.5, endFrequency: 1046.5 * 0.97, duration: 1.5, volume: 0.007, delay: 0.55, attack: 0.4, breath: 0.3, wet: 0.95, pan: 0.35 });
     } else if (mode === 'exit') {
       this.attracting = false;
-      this._tone({
-        frequency: 392,
-        endFrequency: 196,
-        duration: 1.0,
-        volume: 0.018,
-        type: 'sine',
-        filter: 1400,
-        wet: 0.7,
-      });
-      this._noiseVoice({
-        duration: 0.8,
-        volume: 0.006,
-        attack: 0.1,
-        filterType: 'bandpass',
-        frequency: 1800,
-        endFrequency: 700,
-        q: 2,
-        wet: 0.7,
-      });
+      this._flute({ frequency: 392, endFrequency: 196, duration: 1.4, volume: 0.018, attack: 0.24, breath: 0.3, wet: 0.85 });
+      this._flute({ frequency: 523.25, endFrequency: 329.63, duration: 1.2, volume: 0.008, delay: 0.16, attack: 0.26, breath: 0.28, wet: 0.92, pan: -0.3 });
     }
   }
 
-  /** 每組共振波甩出去時的空靈泛音。 */
+  /** 共振波：一圈圈向外擴散的悠長笛音。 */
   pulse() {
     if (!this.enabled) return;
-    this._choir({
-      notes: [220, 277.18, 330],
-      duration: 1.2,
-      volume: 0.014,
-      wet: 0.7,
-      attack: 0.08,
-    });
-    this._tone({
-      frequency: 330,
-      endFrequency: 455,
-      duration: 0.9,
-      volume: 0.03,
-      type: 'sine',
-      filter: 1450,
-      wet: 0.55,
-    });
-    this._tone({
-      frequency: 165,
-      endFrequency: 220,
-      duration: 0.5,
-      volume: 0.02,
-      type: 'triangle',
-      filter: 400,
-      wet: 0.25,
-    });
-    this._metal({ base: 1200, duration: 0.18, volume: 0.005, delay: 0.05, wet: 0.4, pan: -0.2 });
+    this._flute({ frequency: 329.63, endFrequency: 440, duration: 1.35, volume: 0.024, attack: 0.16, breath: 0.34, wet: 0.84, pan: -0.2 });
+    this._flute({ frequency: 659.25, endFrequency: 880, duration: 1.2, volume: 0.009, delay: 0.1, attack: 0.22, breath: 0.3, wet: 0.92, pan: 0.28 });
+    this._fluteChord([220, 329.63, 440], { duration: 1.8, volume: 0.008, spread: 0.11, attack: 0.24, breath: 0.26 });
   }
 
-  /** 解體重組：windup 蓄壓、burst 炸開、gather 吸回、reform 落地成形。 */
+  /** 螢光橘雨傷害：疼痛但仍以長笛表情呈現（顫抖的嘆息）；致死時是低沉的長笛哀鳴。 */
+  hurt(power = 0.5, lethal = false) {
+    if (!this.enabled) return;
+    const p = Math.max(0, Math.min(1, power));
+    const pan = (Math.random() - 0.5) * 0.4;
+    const pitch = 329.63 * (1 - p * 0.22);
+    this._flute({
+      frequency: pitch * 1.06,
+      endFrequency: pitch * 0.78,
+      duration: 0.62 + p * 0.3,
+      volume: 0.022 + p * 0.018,
+      attack: 0.05,
+      breath: 0.52,
+      wet: 0.68,
+      pan,
+      vibratoRate: 7.4,
+      vibratoDepth: Math.max(1.6, pitch * 0.012),
+      bend: 0.09,
+    });
+    if (lethal) {
+      this._flute({ frequency: 196, endFrequency: 82.41, duration: 2.6, volume: 0.038, attack: 0.16, breath: 0.4, wet: 0.88, vibratoRate: 3.4 });
+      this._flute({ frequency: 293.66, endFrequency: 146.83, duration: 2.1, volume: 0.014, delay: 0.1, attack: 0.24, breath: 0.34, wet: 0.92, pan: -0.28 });
+      this._fluteChord([110, 130.81, 164.81], { duration: 3.0, volume: 0.012, spread: 0.16, attack: 0.5, breath: 0.32 });
+    }
+  }
+
+  /** 進化：一階一階往上攀升的長笛琶音；final 是壯闊的最終和弦。 */
+  evolve(stage = 0, final = false) {
+    if (!this.enabled) return;
+    const roots = [196, 261.63, 329.63, 392];
+    const root = roots[Math.min(roots.length - 1, Math.max(0, Math.round(stage * 3)))];
+    const notes = [root, root * 1.25, root * 1.5, root * 2];
+    for (let i = 0; i < notes.length; i++) {
+      this._flute({
+        frequency: notes[i],
+        endFrequency: notes[i] * 1.02,
+        duration: final ? 2.4 + i * 0.25 : 1.35 + i * 0.18,
+        volume: (final ? 0.024 : 0.022) * (1 - i * 0.12),
+        delay: 0.06 + i * (final ? 0.13 : 0.1),
+        attack: 0.14 + i * 0.03,
+        breath: 0.3,
+        wet: 0.86,
+        pan: (i - 1.5) * 0.22,
+        vibratoRate: 4.8 + i * 0.2,
+      });
+    }
+    if (final) {
+      this._fluteChord([261.63, 329.63, 392, 493.88, 659.25], {
+        duration: 3.4,
+        volume: 0.013,
+        spread: 0.16,
+        attack: 0.5,
+        breath: 0.28,
+        wet: 0.9,
+      });
+    }
+  }
+
+  /** 解體重組：全部改用氣流與滑音笛聲，不再有金屬爆裂。 */
   disassemble(mode) {
     if (!this.enabled) return;
-
     if (mode === 'windup') {
-      this._tone({
-        frequency: 140,
-        endFrequency: 900,
-        duration: 0.5,
-        volume: 0.03,
-        type: 'sawtooth',
-        filter: 1800,
-        wet: 0.2,
-      });
-      this._ratchet({ count: 5, interval: 0.08, base: 1800, volume: 0.008, wet: 0.15 });
+      this._flute({ frequency: 196, endFrequency: 392, duration: 0.72, volume: 0.026, attack: 0.08, breath: 0.4, wet: 0.66, vibratoRate: 6.4 });
+      this._flute({ frequency: 293.66, endFrequency: 587.33, duration: 0.62, volume: 0.012, delay: 0.06, attack: 0.1, breath: 0.36, wet: 0.8, pan: 0.25 });
     } else if (mode === 'burst') {
-      this._tone({
-        frequency: 160,
-        endFrequency: 42,
-        duration: 0.5,
-        volume: 0.11,
-        type: 'triangle',
-        filter: 260,
-        wet: 0.2,
-      });
-      this._noiseVoice({
-        duration: 0.5,
-        volume: 0.03,
-        filterType: 'lowpass',
-        frequency: 2200,
-        endFrequency: 300,
-        wet: 0.2,
-      });
-      for (let i = 0; i < 7; i++) {
-        this._metal({
-          base: 500 + Math.random() * 1800,
-          duration: 0.25 + Math.random() * 0.4,
-          volume: 0.008 + Math.random() * 0.008,
-          delay: Math.random() * 0.35,
-          wet: 0.4,
-          pan: (Math.random() - 0.5) * 1.4,
-        });
-      }
-      this._zap({ duration: 0.15, volume: 0.03, wet: 0.2 });
+      this._flute({ frequency: 880, endFrequency: 440, duration: 0.55, volume: 0.034, attack: 0.03, breath: 0.5, wet: 0.72 });
+      this._flute({ frequency: 130.81, endFrequency: 73.42, duration: 0.8, volume: 0.04, attack: 0.04, breath: 0.36, wet: 0.6, pan: -0.2 });
+      this._fluteChord([261.63, 392, 587.33, 783.99], { duration: 1.4, volume: 0.011, spread: 0.09, attack: 0.06, breath: 0.34, wet: 0.86 });
     } else if (mode === 'gather') {
-      // 磁流體吸聚：反向掃頻噪音 + 一路往上收的音高。
-      this._noiseVoice({
-        duration: 1.0,
-        volume: 0.02,
-        attack: 0.6,
-        filterType: 'bandpass',
-        frequency: 500,
-        endFrequency: 2600,
-        q: 2.4,
-        wet: 0.3,
-      });
-      this._tone({
-        frequency: 90,
-        endFrequency: 300,
-        duration: 1.0,
-        volume: 0.03,
-        type: 'sine',
-        filter: 600,
-        wet: 0.3,
-      });
-      this._ratchet({
-        count: 8,
-        interval: 0.07,
-        base: 1500,
-        volume: 0.006,
-        delay: 0.15,
-        wet: 0.3,
-        spread: 0.9,
-      });
-      this._metal({ base: 220, duration: 0.6, volume: 0.014, delay: 0.9, wet: 0.4 });
+      this._flute({ frequency: 220, endFrequency: 440, duration: 1.15, volume: 0.024, attack: 0.3, breath: 0.4, wet: 0.78 });
+      this._flute({ frequency: 392, endFrequency: 783.99, duration: 1.0, volume: 0.013, delay: 0.14, attack: 0.26, breath: 0.36, wet: 0.9, pan: 0.24 });
+      this._flute({ frequency: 659.25, duration: 0.9, volume: 0.007, delay: 0.32, attack: 0.24, breath: 0.3, wet: 0.94, pan: -0.3 });
     } else if (mode === 'reform') {
-      this._tone({
-        frequency: 90,
-        endFrequency: 58,
-        duration: 0.45,
-        volume: 0.05,
-        type: 'sine',
-        filter: 220,
-        wet: 0.2,
-      });
-      this._noiseVoice({
-        duration: 0.4,
-        volume: 0.012,
-        filterType: 'bandpass',
-        frequency: 700,
-        endFrequency: 350,
-        q: 2,
-        wet: 0.2,
-      });
+      this._flute({ frequency: 392, endFrequency: 261.63, duration: 1.1, volume: 0.022, attack: 0.14, breath: 0.32, wet: 0.82 });
+      this._flute({ frequency: 659.25, endFrequency: 523.25, duration: 0.9, volume: 0.008, delay: 0.12, attack: 0.2, breath: 0.28, wet: 0.9, pan: 0.26 });
     }
   }
 
-  /**
-   * 繁殖儀式音效（三階段，於 creature.js 切換階段時呼叫）。
-   *   start   —— 零件被磁力吸過來：上升吸氣、金屬鏗鏘、神秘和聲
-   *   channel —— 注入能量：能量嗡鳴持續攀升、電流、水晶升階琶音
-   *   birth   —— 新個體誕生：閃光爆音、明亮和弦、水晶鐘音、膠質「啵」
-   */
+  /** 繁殖儀式：start 集氣、channel 充能、birth 誕生，全由層層疊疊的長笛和聲組成。 */
   reproduce(phase) {
     if (!this.enabled) return;
-
     if (phase === 'start') {
-      // 低頻往上收：像打開一個吸力場
-      this._tone({
-        frequency: 52,
-        endFrequency: 118,
-        duration: 1.15,
-        volume: 0.05,
-        type: 'sine',
-        filter: 240,
-        wet: 0.28,
-      });
-      this._tone({
-        frequency: 104,
-        endFrequency: 233,
-        duration: 1.15,
-        volume: 0.022,
-        type: 'triangle',
-        filter: 520,
-        wet: 0.4,
-      });
-      // 反向吸氣：帶通噪音由低往高掃
-      this._noiseVoice({
-        duration: 1.15,
-        volume: 0.022,
-        attack: 0.85,
-        filterType: 'bandpass',
-        frequency: 300,
-        endFrequency: 2600,
-        q: 1.8,
-        wet: 0.42,
-      });
-      // 法師儀式感的神祕和聲（D 小調開放音）
-      this._choir({
-        notes: [196.0, 293.66, 392.0],
-        duration: 2.9,
-        volume: 0.017,
-        wet: 0.82,
-        attack: 0.7,
-      });
-      // 零件被吸動的金屬聲：由低到高、左右分散
-      this._ratchet({
-        count: 9,
-        interval: 0.085,
-        base: 1250,
-        volume: 0.0065,
-        delay: 0.06,
-        wet: 0.45,
-        spread: 1.2,
-      });
-      for (let i = 0; i < 7; i++) {
-        this._metal({
-          base: 620 + i * 150 + Math.random() * 220,
-          duration: 0.22 + Math.random() * 0.26,
-          volume: 0.006 + Math.random() * 0.005,
-          delay: 0.08 + i * 0.13 + Math.random() * 0.05,
-          wet: 0.5,
-          pan: (Math.random() - 0.5) * 1.5,
-        });
-      }
-      // 幾顆細小的魔力結晶亮點
+      this._flute({ frequency: 196, endFrequency: 293.66, duration: 1.8, volume: 0.026, attack: 0.36, breath: 0.34, wet: 0.82 });
+      this._fluteChord([196, 293.66, 392], { duration: 3.0, volume: 0.013, spread: 0.16, attack: 0.5, breath: 0.28, wet: 0.88 });
       const sparkles = [659.25, 783.99, 987.77, 1174.66];
       for (let i = 0; i < sparkles.length; i++) {
-        this._crystal({
-          base: sparkles[i],
-          duration: 0.45 + i * 0.08,
-          volume: 0.0045,
-          delay: 0.22 + i * 0.21,
-          wet: 0.7,
-          pan: i % 2 ? 0.4 : -0.4,
-        });
+        this._flute({ frequency: sparkles[i], duration: 1.45 + i * 0.2, volume: 0.007, delay: 0.25 + i * 0.2, attack: 0.26, breath: 0.36, wet: 0.92, pan: i % 2 ? 0.38 : -0.38 });
       }
     } else if (phase === 'channel') {
-      // 能量嗡鳴持續往上爬：兩個微微走音、帶顫音的低音層
-      this._tone({
-        frequency: 98,
-        endFrequency: 196,
-        duration: 1.5,
-        volume: 0.042,
-        type: 'sawtooth',
-        filter: 360,
-        filterEnd: 1900,
-        q: 2.2,
-        attack: 0.2,
-        vibratoRate: 6.2,
-        vibratoDepth: 5.5,
-        wet: 0.4,
-      });
-      this._tone({
-        frequency: 147,
-        endFrequency: 294,
-        duration: 1.48,
-        volume: 0.026,
-        type: 'triangle',
-        filter: 520,
-        filterEnd: 2400,
-        q: 1.6,
-        attack: 0.26,
-        vibratoRate: 7.4,
-        vibratoDepth: 8,
-        wet: 0.5,
-        pan: 0.15,
-      });
-      // 高頻共振：能量越充滿越亮
-      this._tone({
-        frequency: 392,
-        endFrequency: 784,
-        duration: 1.45,
-        volume: 0.016,
-        type: 'sine',
-        filter: 1600,
-        filterEnd: 4200,
-        attack: 0.32,
-        vibratoRate: 11,
-        vibratoDepth: 9,
-        wet: 0.55,
-        pan: -0.18,
-      });
-      // 光束氣流噪音往上掃
-      this._noiseVoice({
-        duration: 1.45,
-        volume: 0.021,
-        attack: 0.3,
-        filterType: 'bandpass',
-        frequency: 700,
-        endFrequency: 4600,
-        q: 2.2,
-        wet: 0.42,
-      });
-      // 施法者式大和弦（C 大三和弦開放）
-      this._choir({
-        notes: [261.63, 392.0, 523.25, 659.25],
-        duration: 2.4,
-        volume: 0.023,
-        wet: 0.86,
-        attack: 0.42,
-      });
-      // 充能電流：越磨越亮
-      const zapDelays = [0.18, 0.62, 1.02];
-      for (let i = 0; i < zapDelays.length; i++) {
-        this._zap({
-          duration: 0.2 + i * 0.04,
-          volume: 0.022 + i * 0.006,
-          delay: zapDelays[i],
-          wet: 0.32,
-          pan: i % 2 === 0 ? -0.35 : 0.35,
-        });
+      this._fluteChord([261.63, 392, 523.25, 659.25], { duration: 3.3, volume: 0.014, spread: 0.11, attack: 0.45, breath: 0.3, wet: 0.88 });
+      this._flute({ frequency: 392, endFrequency: 783.99, duration: 1.8, volume: 0.022, attack: 0.34, breath: 0.38, wet: 0.82 });
+      const arps = [523.25, 659.25, 783.99, 1046.5, 1318.51];
+      for (let i = 0; i < arps.length; i++) {
+        this._flute({ frequency: arps[i], duration: 1.1 + i * 0.12, volume: 0.0075, delay: 0.15 + i * 0.18, attack: 0.2, breath: 0.32, wet: 0.9, pan: i % 2 === 0 ? 0.34 : -0.34 });
       }
-      this._ratchet({
-        count: 12,
-        interval: 0.055,
-        base: 1800,
-        volume: 0.0055,
-        delay: 0.08,
-        wet: 0.45,
-        spread: 0.9,
-      });
-      // 水晶升階琶音：呼應冬眠的冰晶音色，能量一階一階注滿
-      const crystals = [1046.5, 1318.51, 1567.98, 2093.0, 2637.02, 3135.96];
-      for (let i = 0; i < crystals.length; i++) {
-        this._crystal({
-          base: crystals[i],
-          duration: 0.55 + i * 0.08,
-          volume: 0.0065 + i * 0.0008,
-          delay: 0.08 + i * 0.135,
-          wet: 0.62,
-          pan: i % 2 === 0 ? 0.32 : -0.32,
-        });
-      }
-      // 兩下低沉的心跳式推力
-      this._tone({
-        frequency: 72,
-        endFrequency: 52,
-        duration: 0.32,
-        volume: 0.04,
-        type: 'sine',
-        filter: 200,
-        wet: 0.2,
-      });
-      this._tone({
-        frequency: 76,
-        endFrequency: 54,
-        duration: 0.32,
-        volume: 0.036,
-        type: 'sine',
-        filter: 200,
-        delay: 0.72,
-        wet: 0.2,
-      });
+      this._flute({ frequency: 98, endFrequency: 130.81, duration: 1.7, volume: 0.024, delay: 0.5, attack: 0.36, breath: 0.32, wet: 0.72 });
     } else if (phase === 'birth') {
-      // 誕生閃光：高頻爆音 + 低頻落地
-      this._noiseVoice({
-        duration: 0.55,
-        volume: 0.03,
-        attack: 0.004,
-        filterType: 'bandpass',
-        frequency: 3600,
-        endFrequency: 600,
-        q: 0.9,
-        wet: 0.5,
-      });
-      this._tone({
-        frequency: 164,
-        endFrequency: 42,
-        duration: 0.95,
-        volume: 0.085,
-        type: 'triangle',
-        filter: 260,
-        wet: 0.3,
-      });
-      this._zap({ duration: 0.22, volume: 0.032, wet: 0.35 });
-      // 明亮的大調和聲（G 大調感）
-      this._choir({
-        notes: [392.0, 523.25, 659.25, 783.99],
-        duration: 2.5,
-        volume: 0.025,
-        wet: 0.88,
-        attack: 0.05,
-      });
-      // 水晶鐘音和弦：新生命誕生的光澤
-      const chime = [1046.5, 1318.51, 1567.98, 2093.0];
-      for (let i = 0; i < chime.length; i++) {
-        this._crystal({
-          base: chime[i],
-          duration: 1.35 + i * 0.16,
-          volume: 0.016 - i * 0.0015,
-          delay: i * 0.055,
-          wet: 0.68,
-          pan: i % 2 === 0 ? -0.25 : 0.25,
-        });
-      }
-      for (let i = 0; i < 9; i++) {
-        this._crystal({
-          base: 1800 + Math.random() * 2600,
-          duration: 0.25 + Math.random() * 0.45,
-          volume: 0.004 + Math.random() * 0.004,
-          delay: 0.08 + Math.random() * 0.7,
-          wet: 0.6,
-          pan: (Math.random() - 0.5) * 1.3,
-        });
-      }
-      // 新個體膠質「啵」一聲
-      this._tone({
-        frequency: 220,
-        endFrequency: 430,
-        duration: 0.24,
-        volume: 0.032,
-        type: 'sine',
-        filter: 700,
-        attack: 0.015,
-        wet: 0.3,
-      });
-      this._tone({
-        frequency: 420,
-        endFrequency: 290,
-        duration: 0.28,
-        volume: 0.02,
-        type: 'sine',
-        delay: 0.1,
-        filter: 800,
-        wet: 0.32,
-        pan: 0.1,
-      });
-      this._noiseVoice({
-        duration: 1.0,
-        volume: 0.011,
-        attack: 0.06,
-        filterType: 'highpass',
-        frequency: 4800,
-        wet: 0.45,
-      });
+      this._flute({ frequency: 261.63, endFrequency: 523.25, duration: 1.6, volume: 0.034, attack: 0.08, breath: 0.38, wet: 0.72 });
+      this._fluteChord([392, 523.25, 659.25, 783.99], { duration: 3.4, volume: 0.016, spread: 0.11, attack: 0.08, breath: 0.28, wet: 0.9 });
+      this._flute({ frequency: 659.25, endFrequency: 1046.5, duration: 1.1, volume: 0.014, delay: 0.2, attack: 0.14, breath: 0.34, wet: 0.86, pan: 0.3 });
+      this._flute({ frequency: 1046.5, duration: 1.5, volume: 0.006, delay: 0.4, attack: 0.3, breath: 0.34, wet: 0.94, pan: -0.3 });
     }
   }
 
   /**
-   * 第四面牆互動（撲鏡頭）音效：
-   *   notice  —— 急速爬近的金屬腳步 + 上升低吼
-   *   leap    —— 撲躍破風 + 高頻尖嘯
-   *   slam    —— 整隻撞上鏡頭：低頻撞擊 + 黏液啪嘰 + 金屬鏗
-   *   chomp   —— 咬一口：濕黏嚼碎 + 牙關金屬碰撞（index 0..3 音高略不同）
-   *   retreat —— 往後彈開的破風
-   *   land    —— 落地的濕悶撞擊
+   * 第四面牆互動（撲鏡頭）音效，同樣全部是長笛語彙：
+   *   notice 機會的短促上揚笛、leap 上滑、slam 低音長笛+和聲爆開、
+   *   chomp 帶音高的短笛、retreat 頑皮的階梯下行笛、land 落地的低音笛。
    */
   ambush(phase, index = 0) {
     if (!this.enabled) return;
-
     if (phase === 'notice') {
-      this._ratchet({
-        count: 12,
-        interval: 0.032,
-        base: 2200,
-        volume: 0.011,
-        wet: 0.18,
-        spread: 0.9,
-      });
-      this._tone({
-        frequency: 48,
-        endFrequency: 150,
-        duration: 0.48,
-        volume: 0.06,
-        type: 'sawtooth',
-        filter: 260,
-        filterEnd: 700,
-        attack: 0.12,
-        wet: 0.22,
-        vibratoRate: 17,
-        vibratoDepth: 8,
-      });
-      this._noiseVoice({
-        duration: 0.48,
-        volume: 0.03,
-        attack: 0.25,
-        filterType: 'bandpass',
-        frequency: 420,
-        endFrequency: 1900,
-        q: 1.8,
-        wet: 0.28,
-      });
-    } else if (phase === 'leap') {
-      this._noiseVoice({
-        duration: 0.48,
-        volume: 0.11,
-        attack: 0.1,
-        filterType: 'bandpass',
-        frequency: 340,
-        endFrequency: 3000,
-        q: 1.4,
-        wet: 0.3,
-      });
-      this._formant({
-        f0: 320,
-        f0Mid: 980,
-        f0End: 520,
-        duration: 0.42,
-        volume: 0.034,
-        formants: [[900, 1], [1700, 0.7], [3100, 0.4]],
-        vibratoRate: 13,
-        vibratoDepth: 30,
-        breath: 0.35,
-        wet: 0.46,
-        attack: 0.02,
-      });
-    } else if (phase === 'slam') {
-      this._tone({
-        frequency: 130,
-        endFrequency: 36,
-        duration: 0.7,
-        volume: 0.2,
-        type: 'triangle',
-        filter: 220,
-        wet: 0.25,
-      });
-      this._noiseVoice({
-        duration: 0.55,
-        volume: 0.19,
-        attack: 0.004,
-        filterType: 'lowpass',
-        frequency: 1700,
-        endFrequency: 150,
-        q: 0.9,
-        wet: 0.36,
-      });
-      this._noiseVoice({
-        duration: 0.36,
-        volume: 0.11,
-        attack: 0.008,
-        filterType: 'bandpass',
-        frequency: 720,
-        endFrequency: 240,
-        q: 1.5,
-        wet: 0.32,
-      });
-      this._metal({ base: 230, duration: 0.55, volume: 0.05, wet: 0.36, pan: -0.15 });
-      this._metal({ base: 1500, duration: 0.3, volume: 0.022, delay: 0.015, wet: 0.4, pan: 0.2 });
-      this._zap({ duration: 0.18, volume: 0.035, wet: 0.32 });
-      // 貼到臉上時先拉一聲尖銳的崇拜／挑釁尖叫（上衝、破音、顫抖）
-      this._formant({
-        f0: 600,
-        f0Mid: 1520,
-        f0End: 780,
-        duration: 0.52,
-        volume: 0.05,
-        delay: 0.02,
-        formants: [[1080, 1], [2250, 0.75], [3600, 0.45]],
-        vibratoRate: 14,
-        vibratoDepth: 90,
-        breath: 0.5,
-        wet: 0.42,
-        attack: 0.015,
-      });
-      this._noiseVoice({
-        duration: 0.42,
-        volume: 0.028,
-        attack: 0.05,
-        filterType: 'bandpass',
-        frequency: 1800,
-        endFrequency: 4200,
-        q: 2.6,
-        wet: 0.42,
-      });
-    } else if (phase === 'chomp') {
-      const n = Math.max(0, index | 0);
-      const pitch = 1 + n * 0.055;
-      this._tone({
-        frequency: 104 * pitch,
-        endFrequency: 38,
-        duration: 0.32,
-        volume: 0.14,
-        type: 'triangle',
-        filter: 200,
-        wet: 0.2,
-        pan: (n % 2 === 0 ? -1 : 1) * 0.14,
-      });
-      this._noiseVoice({
-        duration: 0.26,
-        volume: 0.12,
-        attack: 0.005,
-        filterType: 'bandpass',
-        frequency: 460 * pitch,
-        endFrequency: 130,
-        q: 1.4,
-        wet: 0.28,
-        pan: (n % 2 === 0 ? -1 : 1) * 0.12,
-      });
-      this._noiseVoice({
-        duration: 0.1,
-        volume: 0.045,
-        attack: 0.003,
-        filterType: 'highpass',
-        frequency: 1600,
-        q: 0.9,
-        wet: 0.3,
-      });
-      this._metal({ base: 300 * pitch, duration: 0.26, volume: 0.055, wet: 0.34, pan: 0.12 });
-      this._metal({ base: 1150 * pitch, duration: 0.16, volume: 0.024, delay: 0.012, wet: 0.35, pan: -0.18 });
-      this._ratchet({
-        count: 4,
-        interval: 0.02,
-        base: 1700 * pitch,
-        volume: 0.007,
-        wet: 0.28,
-        spread: 0.7,
-      });
-      // 每咬一口都帶一聲奸笑「嘻／嘿嘿」的短促高音，越咬越高越得意
-      const laughPitch = 1.0 + n * 0.07;
-      this._formant({
-        f0: 560 * laughPitch,
-        f0Mid: 940 * laughPitch,
-        f0End: 620 * laughPitch,
-        duration: 0.17,
-        volume: 0.034,
-        delay: 0.015,
-        formants: [[1120, 1], [2150, 0.72], [3350, 0.42]],
-        vibratoRate: 16,
-        vibratoDepth: 65,
-        breath: 0.42,
-        wet: 0.38,
-        attack: 0.012,
-        pan: (n % 2 === 0 ? 0.16 : -0.16),
-      });
-    } else if (phase === 'retreat') {
-      this._noiseVoice({
-        duration: 0.54,
-        volume: 0.08,
-        attack: 0.06,
-        filterType: 'bandpass',
-        frequency: 2300,
-        endFrequency: 300,
-        q: 1.3,
-        wet: 0.3,
-      });
-      this._tone({
-        frequency: 520,
-        endFrequency: 180,
-        duration: 0.45,
-        volume: 0.03,
-        type: 'sine',
-        filter: 1200,
-        wet: 0.4,
-        vibratoRate: 11,
-        vibratoDepth: 16,
-      });
-      // 跳回原位前回頭嘲笑：一連串上揚又忽高忽低的奸笑，結尾再拉長挑釁尖叫
-      const cackle = [1.34, 1.2, 1.31, 1.14, 1.27, 1.09, 1.24];
-      for (let i = 0; i < cackle.length; i++) {
-        const p = cackle[i];
-        this._formant({
-          f0: 540 * p,
-          f0Mid: 960 * p,
-          f0End: 620 * p,
-          duration: 0.14,
-          volume: 0.036 * (1 - i * 0.045),
-          delay: 0.06 + i * 0.09,
-          formants: [[1100, 1], [2200, 0.75], [3400, 0.45]],
-          vibratoRate: 19,
-          vibratoDepth: 60,
-          breath: 0.45,
-          wet: 0.42,
-          attack: 0.01,
-          pan: i % 2 === 0 ? -0.26 : 0.26,
+      for (let i = 0; i < 3; i++) {
+        this._flute({
+          frequency: 261.63 * (1 + i * 0.06),
+          endFrequency: 329.63 * (1 + i * 0.06),
+          duration: 0.55,
+          volume: 0.02 + i * 0.004,
+          delay: i * 0.13,
+          attack: 0.05,
+          breath: 0.42,
+          wet: 0.72,
+          pan: (i - 1) * 0.25,
         });
       }
-      this._formant({
-        f0: 700,
-        f0Mid: 1650,
-        f0End: 1040,
-        duration: 0.62,
-        volume: 0.032,
-        delay: 0.74,
-        formants: [[1180, 1], [2350, 0.78], [3700, 0.42]],
-        vibratoRate: 12,
-        vibratoDepth: 95,
-        breath: 0.5,
-        wet: 0.45,
-        attack: 0.02,
-        pan: 0.1,
-      });
+    } else if (phase === 'leap') {
+      this._flute({ frequency: 329.63, endFrequency: 987.77, duration: 0.55, volume: 0.036, attack: 0.06, breath: 0.48, wet: 0.72 });
+      this._flute({ frequency: 493.88, endFrequency: 1318.51, duration: 0.5, volume: 0.014, delay: 0.04, attack: 0.08, breath: 0.42, wet: 0.82, pan: 0.28 });
+    } else if (phase === 'slam') {
+      this._flute({ frequency: 130.81, endFrequency: 65.41, duration: 0.85, volume: 0.055, attack: 0.025, breath: 0.36, wet: 0.56 });
+      this._fluteChord([261.63, 392, 523.25, 698.46], { duration: 1.7, volume: 0.017, spread: 0.05, attack: 0.03, breath: 0.36, wet: 0.82 });
+      this._flute({ frequency: 880, endFrequency: 1174.66, duration: 0.5, volume: 0.018, delay: 0.04, attack: 0.04, breath: 0.42, wet: 0.76, pan: 0.2 });
+    } else if (phase === 'chomp') {
+      const n = Math.max(0, index | 0);
+      const pitch = 1 + n * 0.07;
+      const pan = (n % 2 === 0 ? -1 : 1) * 0.18;
+      this._flute({ frequency: 523.25 * pitch, endFrequency: 783.99 * pitch, duration: 0.32, volume: 0.038, attack: 0.025, breath: 0.42, wet: 0.68, pan });
+      this._flute({ frequency: 130.81 * pitch, endFrequency: 98 * pitch, duration: 0.34, volume: 0.034, attack: 0.03, breath: 0.32, wet: 0.58, pan: -pan });
+      this._flute({ frequency: 1046.5 * pitch, duration: 0.55, volume: 0.01, delay: 0.03, attack: 0.05, breath: 0.35, wet: 0.86, pan: pan * 0.6 });
+    } else if (phase === 'retreat') {
+      this._flute({ frequency: 659.25, endFrequency: 329.63, duration: 0.65, volume: 0.026, attack: 0.06, breath: 0.38, wet: 0.76, vibratoRate: 6.0 });
+      const cackle = [1046.5, 987.77, 1174.66, 880, 1046.5, 783.99, 987.77];
+      for (let i = 0; i < cackle.length; i++) {
+        this._flute({
+          frequency: cackle[i],
+          endFrequency: cackle[i] * 1.12,
+          duration: 0.42,
+          volume: 0.014 * (1 - i * 0.06),
+          delay: 0.06 + i * 0.1,
+          attack: 0.04,
+          breath: 0.4,
+          wet: 0.82,
+          pan: i % 2 === 0 ? -0.32 : 0.32,
+        });
+      }
+      this._flute({ frequency: 880, endFrequency: 1174.66, duration: 0.9, volume: 0.016, delay: 0.82, attack: 0.08, breath: 0.36, wet: 0.86 });
     } else if (phase === 'land') {
-      this._tone({
-        frequency: 112,
-        endFrequency: 40,
-        duration: 0.42,
-        volume: 0.13,
-        type: 'triangle',
-        filter: 210,
-        wet: 0.22,
-      });
-      this._noiseVoice({
-        duration: 0.36,
-        volume: 0.1,
-        attack: 0.006,
-        filterType: 'bandpass',
-        frequency: 540,
-        endFrequency: 160,
-        q: 1.3,
-        wet: 0.28,
-      });
-      this._ratchet({
-        count: 4,
-        interval: 0.035,
-        base: 1300,
-        volume: 0.008,
-        delay: 0.04,
-        wet: 0.3,
-        spread: 0.8,
-      });
+      this._flute({ frequency: 174.61, endFrequency: 98, duration: 0.95, volume: 0.034, attack: 0.04, breath: 0.36, wet: 0.62 });
+      this._flute({ frequency: 349.23, endFrequency: 261.63, duration: 0.8, volume: 0.011, delay: 0.06, attack: 0.1, breath: 0.32, wet: 0.82, pan: 0.22 });
     }
   }
 

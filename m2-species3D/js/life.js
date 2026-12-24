@@ -35,6 +35,8 @@ export class BackgroundLife {
     this.rand = makeRandom(seed);
 
     this.all = [];
+    // 其他個體的聲音回呼（main.js 接到 CreatureSound.lifeVoice）；讓背景小生物也發出長笛般的呼喚
+    this.onVoice = null;
 
     // 場上獵物減量：徘徊者 3 隻、同時最多 2 隻過境，生成間隔也拉長
     this.migrantTimer = 2.8;
@@ -229,6 +231,13 @@ export class BackgroundLife {
       pool,
       shadow,
       size,
+      // 覓食／吸食能量成長：size 是實際體型（狩獵、接班都會用到），renderSize 只做平滑視覺
+      baseSize: size,
+      maxSize: size * range(this.rand, 1.7, 2.05),
+      renderSize: size,
+      forageTimer: range(this.rand, 2.2, 6.5),
+      forageGlow: 0,
+      voiceTimer: range(this.rand, 3.0, 10.0),
       state,
       stateTime: 0,
       claimed: false,
@@ -344,6 +353,42 @@ export class BackgroundLife {
     item.rangeX = range(this.rand, 1.0, 2.4);
     item.speed = range(this.rand, 0.18, 0.36);
     return item;
+  }
+
+  /**
+   * 主體死亡後接班：挑一隻距離最近、可自由活動的小個體（過境／新生／徘徊），
+   * 把它從場景移除並回傳位置與體型，讓主控物件接手成為新的主體。
+   * 找不到就回傳 null，由 creature 自己生成新的主體。
+   */
+  takeoverNear(x, z, maxDist = 24) {
+    let bestIndex = -1;
+    let bestScore = Infinity;
+    for (let i = 0; i < this.all.length; i++) {
+      const item = this.all[i];
+      if (item.claimed) continue;
+      const st = item.state;
+      if (st !== 'wander' && st !== 'migrate' && st !== 'offspring') continue;
+      if (st === 'offspring' && item.stateTime < 0.8) continue;
+      const p = item.holder.position;
+      const d = Math.hypot(p.x - x, p.z - z);
+      if (d > maxDist) continue;
+      // 優先選前景可獵捕的小個體；背景徘徊者距離較遠時才輪到牠
+      const score = d + (st === 'wander' ? 10 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        bestIndex = i;
+      }
+    }
+    if (bestIndex < 0) return null;
+    const item = this.all[bestIndex];
+    const result = {
+      x: item.holder.position.x,
+      z: item.holder.position.z,
+      size: item.size,
+      state: item.state,
+    };
+    this._remove(bestIndex);
+    return result;
   }
 
   /**
@@ -548,6 +593,56 @@ export class BackgroundLife {
     item.duration = 2.4 + Math.random() * 1.2;
   }
 
+  /**
+   * 背景個體也會自己「覓食／吸食能量」慢慢長大：
+   *   - 平時慢慢吸收環境能量，每幾秒長大一點，上限約為出生體型的 1.7～2 倍。
+   *   - 靠近地上的黏液灘（splat）時吸收更快，還會讓黏液灘稍微消耗、早點乾掉。
+   *   - 成長時身體會亮一下、鼓一下，像吸了一口能量。
+   * 另外計時發出悠長的長笛呼喚（this.onVoice）。
+   */
+  _updateForaging(m, dt) {
+    if (m.size < m.maxSize - 0.0005) {
+      m.forageTimer -= dt;
+      const p = m.holder.position;
+      let nearSplat = null;
+      for (let i = 0; i < this.splats.length; i++) {
+        const s = this.splats[i];
+        if (!s.mesh.visible || s.life >= s.duration) continue;
+        const dx = p.x - s.mesh.position.x;
+        const dz = p.z - s.mesh.position.z;
+        const reach = 1.25 + m.size * 1.15 + (s.mesh.scale.x || 0.004) * 0.35;
+        if (dx * dx + dz * dz < reach * reach) {
+          nearSplat = s;
+          break;
+        }
+      }
+      if (nearSplat) m.forageTimer -= dt * 1.25; // 在黏液灘旁邊吸食更快
+      if (m.forageTimer <= 0) {
+        m.forageTimer = nearSplat ? 1.7 + this.rand() * 1.3 : 4.4 + this.rand() * 3.4;
+        const gain = nearSplat ? 0.034 + this.rand() * 0.022 : 0.014 + this.rand() * 0.012;
+        const relative = m.size / Math.max(0.001, m.baseSize);
+        m.size = Math.min(m.maxSize, m.size + gain * (0.7 + 0.3 * Math.min(2, relative)));
+        m.forageGlow = 1;
+        if (nearSplat) nearSplat.life = Math.min(nearSplat.duration, nearSplat.life + 0.16);
+      }
+    }
+
+    if (!this.onVoice) return;
+    m.voiceTimer -= dt;
+    if (m.voiceTimer <= 0) {
+      m.voiceTimer = 7 + this.rand() * 9;
+      if (!m.claimed && m.state !== 'caught' && m.state !== 'collapse') {
+        // 越小隻、音高越高；看起來像一群會在廢墟裡唱歌的小生物
+        const pitch = 1 + (0.78 - Math.min(0.78, m.size)) * 0.55;
+        this.onVoice({
+          pitch,
+          pan: THREE.MathUtils.clamp(m.holder.position.x / 22, -0.85, 0.85),
+          size: m.size,
+        });
+      }
+    }
+  }
+
   _remove(index) {
     const item = this.all[index];
     this.group.remove(item.holder);
@@ -590,9 +685,15 @@ export class BackgroundLife {
     for (let i = this.all.length - 1; i >= 0; i--) {
       const m = this.all[i];
       m.stateTime += dt;
+      // 平滑體型 + 吸食能量後的發光衰減
+      m.renderSize += (m.size - m.renderSize) * (1 - Math.exp(-dt * 3.4));
+      m.forageGlow = (m.forageGlow || 0) * Math.exp(-dt * 2.8);
+      if (!m.claimed && m.state !== 'caught' && m.state !== 'collapse' && m.state !== 'descend') {
+        this._updateForaging(m, dt);
+      }
 
       const p = m.holder.position;
-      const size = m.size;
+      const size = m.renderSize;
       const rig = m.rig;
       const body = m.body;
       const skirt = m.skirt;
@@ -603,12 +704,14 @@ export class BackgroundLife {
         const nx = sx / 1.32;
         const ny = Math.max(0.22, sy / 0.62);
         const nz = sz / 1.18;
+        const forageGlow = m.forageGlow || 0;
+        const glowTotal = glow + forageGlow * 0.4;
         rig.position.set(0, bob, 0);
         rig.rotation.set(opts.pitch ?? 0, lean, opts.roll ?? 0);
         rig.scale.set(
-          size * (opts.scaleX ?? 1),
-          size * (opts.scaleY ?? 1),
-          size * (opts.scaleZ ?? 1)
+          size * (1 + forageGlow * 0.1) * (opts.scaleX ?? 1),
+          size * (1 + forageGlow * 0.1) * (opts.scaleY ?? 1),
+          size * (1 + forageGlow * 0.1) * (opts.scaleZ ?? 1)
         );
         rig.visible = true;
 
@@ -616,7 +719,7 @@ export class BackgroundLife {
         skirt.mesh.scale.set(nx, ny, nz);
         skirt.mesh.position.z = -(opts.drag ?? 0.12) * 0.35;
 
-        const pulseVal = THREE.MathUtils.clamp((1 - ny) * 2.6 + (opts.pulse ?? 0), -1, 1);
+        const pulseVal = THREE.MathUtils.clamp((1 - ny) * 2.6 + (opts.pulse ?? 0) + forageGlow * 0.18, -1, 1);
         const fade = opts.fade ?? 1;
         const bu = body.uniforms;
         bu.uTime.value = time;
@@ -642,13 +745,13 @@ export class BackgroundLife {
         m.gearSpeed = 0.7 + m.walk * 1.8;
         for (const gear of m.gears) gear.update(dt, m.gearSpeed);
 
-        m.core.scale.setScalar(0.9 + 0.1 * Math.sin(time * 2.4 + m.phase) + glow * 0.22);
-        m.core.material.opacity = (0.65 + glow * 0.3) * fade;
+        m.core.scale.setScalar(0.9 + 0.1 * Math.sin(time * 2.4 + m.phase) + glowTotal * 0.22);
+        m.core.material.opacity = Math.min(1, (0.65 + glowTotal * 0.3) * fade);
         for (const g of m.glands) {
           const gp = 0.9 + Math.sin(time * 3.1 + g.phase) * 0.12;
-          g.orb.scale.setScalar(gp * (0.78 + glow * 0.4));
-          g.halo.scale.setScalar(g.base * (0.82 + glow * 0.5));
-          g.halo.material.opacity = (0.38 + glow * 0.35) * fade;
+          g.orb.scale.setScalar(gp * (0.78 + glowTotal * 0.4));
+          g.halo.scale.setScalar(g.base * (0.82 + glowTotal * 0.5));
+          g.halo.material.opacity = Math.min(1, (0.38 + glowTotal * 0.35) * fade);
         }
 
         m.pool.uniforms.uTime.value = time;

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<title>probe</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+  iframe { width: 100vw; height: 100vh; border: 0; display: block; }
+  #out { display: none; }
+</style>
+</head>
+<body>
+<iframe id="f" src="index.html?debug"></iframe>
+<pre id="out">PENDING</pre>
+<script>
+const out = document.getElementById('out');
+const frame = document.getElementById('f');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function run() {
+  const log = {};
+  let win = null;
+  for (let i = 0; i < 200; i++) {
+    win = frame.contentWindow;
+    if (win && win.__creature) break;
+    await sleep(50);
+  }
+  if (!win || !win.__creature) {
+    out.textContent = JSON.stringify({ ok: false, reason: 'no __creature', dom: win?.document?.getElementById('error')?.textContent });
+    document.title = 'DONE';
+    return;
+  }
+  const c = win.__creature;
+  const life = win.__life;
+  const weather = win.__weather;
+  c.onDeath = (info) => { win.__deathInfo = info; };
+  c.onSuccession = (info) => { win.__succInfo = info; win.__succCount = (win.__succCount || 0) + 1; };
+  c.hunt.cooldown = 999;
+
+  // 1) 進化：每 3 隻升一階，第 3 階後固定
+  const evoSteps = [];
+  for (let n = 1; n <= 10; n++) {
+    c.hunt.phase = 'absorb';
+    c.hunt.t = 0.02;
+    c.hunt.grown = false;
+    c.hunt.prey = null;
+    c.hunt.domePower = 0;
+    c.hunt.beamPower = 0;
+    c.hunt.vortexPower = 0;
+    c.hunt.lastTarget.set(c.pos.x + 1.8, 0.45, c.pos.z);
+    c._updateHunt(0.02, 10 + n);
+    c.hunt.phase = 'idle';
+    evoSteps.push({ n, meals: c.mealsEaten, stage: c.evolutionStage, target: c.feedTarget });
+  }
+  log.evoSteps = evoSteps;
+  await sleep(1600);
+  log.growth = {
+    feedScale: +c.feedScale.toFixed(3),
+    feedTarget: c.feedTarget,
+    bodyHolderScale: +c.bodyHolder.scale.x.toFixed(3),
+    evoFlash: +c.evoFlash.toFixed(3),
+  };
+
+  // 2) 螢光橘雨傷害：扣血、暗沉、疼痛
+  weather.setWeather('rain', { instant: true });
+  await sleep(2500);
+  log.rain = {
+    health: +c.health.toFixed(3),
+    rainExposure: +c.rainExposure.toFixed(3),
+    hurtVisual: +c.hurtVisual.toFixed(3),
+    painPower: +c.painPower.toFixed(3),
+    dead: c.dead,
+  };
+
+  // 3) 致死 → 解體 → 接班
+  const lifeBefore = life.all.length;
+  const posBefore = { x: +c.pos.x.toFixed(2), z: +c.pos.z.toFixed(2) };
+  c.health = 0.03;
+  await sleep(1600);
+  log.deathMid = {
+    dead: c.dead,
+    health: c.health,
+    idleType: c.idleAction.type,
+    idleMode: c.idleAction.mode,
+    scatter: +c.scatterPower.toFixed(2),
+    deathInfo: win.__deathInfo || null,
+  };
+  await sleep(1000);
+  log.deathRest = {
+    dead: c.dead,
+    idleType: c.idleAction.type,
+    idleMode: c.idleAction.mode,
+    scatter: +c.scatterPower.toFixed(2),
+    deathTimer: +c.deathTimer.toFixed(2),
+  };
+  await sleep(2800);
+  log.succession = {
+    dead: c.dead,
+    health: +c.health.toFixed(3),
+    stage: c.evolutionStage,
+    meals: c.mealsEaten,
+    feedTarget: c.feedTarget,
+    invuln: +c.invulnTimer.toFixed(2),
+    idleType: c.idleAction.type,
+    idleMode: c.idleAction.mode,
+    lifeBefore,
+    lifeAfter: life.all.length,
+    posBefore,
+    posAfter: { x: +c.pos.x.toFixed(2), z: +c.pos.z.toFixed(2) },
+    succInfo: win.__succInfo || null,
+  };
+
+  // 4) 沒有可接班者 → 原地附近生成新主體
+  c.invulnTimer = 0;
+  const origTakeover = life.takeoverNear;
+  life.takeoverNear = () => null;
+  c.health = 0.02;
+  await sleep(4700);
+  log.fallback = {
+    dead: c.dead,
+    health: +c.health.toFixed(3),
+    stage: c.evolutionStage,
+    succInfo: win.__succInfo || null,
+    pos: { x: +c.pos.x.toFixed(2), z: +c.pos.z.toFixed(2) },
+  };
+  life.takeoverNear = origTakeover;
+
+  const errEl = win.document.getElementById('error');
+  log.errorOverlay = errEl && errEl.style.display === 'flex' ? errEl.textContent.slice(0, 800) : null;
+  log.ok = true;
+  out.textContent = JSON.stringify(log);
+  document.title = 'DONE';
+}
+run().catch((e) => {
+  out.textContent = JSON.stringify({ ok: false, error: String(e && e.stack || e) });
+  document.title = 'DONE';
+});
+</script>
+</body>
+</html>

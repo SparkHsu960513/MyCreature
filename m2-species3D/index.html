@@ -162,33 +162,85 @@
         opacity: 0;
       }
 
-      /* 撲鏡頭事件：黏液暗角與被包覆的邊緣染色（opacity 由 js/ambush.js 控制） */
+      /* 撲鏡頭事件：整團黏液包覆鏡頭的邊緣暗角、收攏的黏液膜與觸手戳點閃光
+         （opacity、--wrap、--poke-* 由 js/ambush.js 每幀控制） */
       #ambush-overlay {
+        --wrap: 1.06;
+        --poke-alpha: 0;
+        --poke-x: 50%;
+        --poke-y: 50%;
         position: fixed;
         inset: 0;
         z-index: 4;
         pointer-events: none;
         opacity: 0;
+        overflow: hidden;
         background:
           radial-gradient(
-            ellipse 64% 58% at 50% 50%,
-            rgba(0, 0, 0, 0) 34%,
-            rgba(2, 10, 10, 0.42) 62%,
-            rgba(1, 6, 7, 0.93) 100%
+            ellipse 66% 60% at 50% 50%,
+            rgba(0, 0, 0, 0) 30%,
+            rgba(3, 15, 14, 0.46) 62%,
+            rgba(1, 6, 7, 0.95) 100%
           ),
-          radial-gradient(circle at 7% 16%, rgba(12, 88, 77, 0.5) 0, rgba(12, 88, 77, 0) 26%),
-          radial-gradient(circle at 94% 84%, rgba(168, 76, 18, 0.42) 0, rgba(168, 76, 18, 0) 28%),
-          radial-gradient(circle at 88% 12%, rgba(9, 42, 40, 0.55) 0, rgba(9, 42, 40, 0) 22%);
+          radial-gradient(circle at 7% 16%, rgba(12, 116, 101, 0.55) 0, rgba(12, 88, 77, 0) 30%),
+          radial-gradient(circle at 94% 84%, rgba(198, 92, 22, 0.5) 0, rgba(168, 76, 18, 0) 32%),
+          radial-gradient(ellipse 28% 20% at 24% 80%, rgba(66, 255, 222, 0.16) 0, rgba(0, 0, 0, 0) 72%),
+          radial-gradient(ellipse 24% 15% at 78% 20%, rgba(255, 176, 90, 0.18) 0, rgba(0, 0, 0, 0) 72%),
+          radial-gradient(ellipse 20% 26% at 92% 52%, rgba(8, 54, 49, 0.55) 0, rgba(0, 0, 0, 0) 75%),
+          radial-gradient(ellipse 22% 18% at 8% 40%, rgba(48, 30, 12, 0.4) 0, rgba(0, 0, 0, 0) 75%);
       }
 
+      /* 收攏的黏液膜：一層帶水光的橢圓邊緣，從畫面外向內裹住鏡頭 */
+      #ambush-overlay::before {
+        content: "";
+        position: absolute;
+        inset: -8%;
+        border-radius: 46% 54% 51% 49% / 52% 47% 53% 48%;
+        transform: scale(var(--wrap, 1.06)) rotate(-3deg);
+        transform-origin: 50% 50%;
+        background:
+          radial-gradient(
+            ellipse 58% 54% at 50% 50%,
+            rgba(0, 0, 0, 0) 50%,
+            rgba(10, 78, 69, 0.32) 64%,
+            rgba(3, 18, 17, 0.72) 82%,
+            rgba(1, 5, 6, 0.9) 100%
+          ),
+          conic-gradient(
+            from 22deg at 50% 50%,
+            rgba(50, 255, 222, 0.14),
+            rgba(0, 0, 0, 0) 16%,
+            rgba(255, 164, 76, 0.14) 28%,
+            rgba(0, 0, 0, 0) 42%,
+            rgba(50, 255, 222, 0.1) 58%,
+            rgba(0, 0, 0, 0) 72%,
+            rgba(255, 164, 76, 0.12) 86%,
+            rgba(50, 255, 222, 0.14)
+          );
+        filter: blur(5px);
+        opacity: 0.92;
+      }
+
+      /* 觸手戳到鏡頭的位置閃一下暖光，並留下薄薄的黏液拖痕 */
       #ambush-overlay::after {
         content: "";
         position: absolute;
         inset: 0;
+        opacity: var(--poke-alpha, 0);
+        mix-blend-mode: screen;
         background:
-          radial-gradient(ellipse 12% 22% at 10% 46%, rgba(0, 0, 0, 0.5) 0, rgba(0, 0, 0, 0) 70%),
-          radial-gradient(ellipse 16% 10% at 52% 96%, rgba(0, 0, 0, 0.55) 0, rgba(0, 0, 0, 0) 72%),
-          radial-gradient(ellipse 14% 12% at 90% 36%, rgba(0, 0, 0, 0.45) 0, rgba(0, 0, 0, 0) 72%);
+          radial-gradient(
+            circle at var(--poke-x, 50%) var(--poke-y, 50%),
+            rgba(255, 235, 200, 0.82) 0,
+            rgba(255, 170, 82, 0.42) 4%,
+            rgba(115, 255, 226, 0.18) 9%,
+            rgba(0, 0, 0, 0) 19%
+          ),
+          radial-gradient(
+            ellipse 34% 22% at var(--poke-x, 50%) var(--poke-y, 50%),
+            rgba(255, 190, 110, 0.16) 0,
+            rgba(0, 0, 0, 0) 100%
+          );
       }
 
       /* 四周淡淡的暗角，讓視線集中在中央的生物身上 */
@@ -221,6 +273,86 @@
         text-shadow: 0 1px 6px rgba(255, 250, 238, 0.5);
         user-select: none;
         pointer-events: none;
+      }
+
+      #vital {
+        position: fixed;
+        left: 22px;
+        bottom: 48px;
+        z-index: 3;
+        display: grid;
+        gap: 5px;
+        width: 208px;
+        padding: 9px 11px 8px;
+        border: 1px solid rgba(48, 75, 73, 0.16);
+        border-radius: 13px;
+        background: rgba(245, 249, 241, 0.48);
+        backdrop-filter: blur(8px);
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        color: rgba(37, 57, 57, 0.78);
+        user-select: none;
+        pointer-events: none;
+        transition: border-color 0.3s ease, background 0.3s ease;
+      }
+
+      #vital.hurt {
+        border-color: rgba(178, 104, 38, 0.42);
+        background: rgba(236, 226, 208, 0.55);
+      }
+
+      #vital .vital-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      #vital .vital-tag {
+        flex: 0 0 26px;
+        color: rgba(37, 57, 57, 0.62);
+      }
+
+      #vital .vital-bar {
+        position: relative;
+        flex: 1;
+        height: 5px;
+        overflow: hidden;
+        border-radius: 999px;
+        background: rgba(48, 75, 73, 0.14);
+      }
+
+      #vital .vital-bar i {
+        position: absolute;
+        inset: 0 auto 0 0;
+        display: block;
+        width: 100%;
+        border-radius: inherit;
+        background: linear-gradient(90deg, #35ffe0, #1aa99b);
+        transition: width 0.12s linear, background 0.3s ease;
+      }
+
+      #vital .vital-bar i.low {
+        background: linear-gradient(90deg, #ff6a3d, #c2402a);
+      }
+
+      #vital .vital-bar.evo i {
+        background: linear-gradient(90deg, #ffb35c, #f07f3c);
+      }
+
+      #vital .vital-stage {
+        flex: 0 0 24px;
+        text-align: right;
+        color: rgba(11, 107, 98, 0.78);
+        letter-spacing: 0.04em;
+      }
+
+      #vital .vital-note {
+        font-size: 9.5px;
+        letter-spacing: 0.06em;
+        color: rgba(37, 57, 57, 0.56);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       #sound-toggle {
@@ -308,6 +440,13 @@
         border-color: rgba(11, 107, 98, 0.22);
       }
 
+      @media (max-width: 680px) {
+        #vital {
+          bottom: 96px;
+          width: 186px;
+        }
+      }
+
       @media (max-width: 560px) {
         #keys {
           bottom: 54px;
@@ -368,6 +507,18 @@
       <span class="dot"></span>
       <span>M2 // 機械共生黏液體</span>
       <span class="thin">3D SPECIMEN</span>
+    </div>
+    <div id="vital" aria-label="主體狀態">
+      <div class="vital-row">
+        <span class="vital-tag">生命</span>
+        <span class="vital-bar"><i id="vital-health"></i></span>
+      </div>
+      <div class="vital-row">
+        <span class="vital-tag">進化</span>
+        <span class="vital-bar evo"><i id="vital-evolve"></i></span>
+        <span id="vital-stage" class="vital-stage">0/3</span>
+      </div>
+      <div id="vital-note" class="vital-note">再捕食 3 隻進化下一階</div>
     </div>
     <button id="sound-toggle" type="button" aria-pressed="false">聲音：關</button>
 

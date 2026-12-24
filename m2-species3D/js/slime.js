@@ -56,6 +56,9 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
     uScatter: { value: 0 },
     uBeacon: { value: 0 },
     uHuntAttract: { value: 0 },
+    uHurt: { value: 0 },
+    uPain: { value: 0 },
+    uEvolve: { value: 0 },
     uFade: { value: 1 },
   };
 
@@ -74,6 +77,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       uniform float uScatter;
       uniform float uBeacon;
       uniform float uHuntAttract;
+      uniform float uPain;
+      uniform float uEvolve;
 
       varying vec3 vNormalW;
       varying vec3 vPosW;
@@ -110,7 +115,16 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         // 冬眠硬化時的結晶稜線
         float facet = sin(ang * 6.0 + p.y * 2.5) * 0.045 * uDormant;
 
-        return scallop * rim + ringWave + beaconWave + facet + huntWave;
+        // 螢光橘雨侵蝕：像被連續揍到表面不斷抽動的疼痛波紋
+        float painWave = (
+            sin(p.y * 7.5 + t * 11.5 + sin(ang * 2.0 - t * 3.5) * 0.9) * 0.062
+          + sin(p.x * 8.0 - t * 14.0 + p.z * 6.0) * 0.036
+        ) * uPain * (0.35 + 0.65 * rim) * alive;
+
+        // 進化：體內能量更旺盛，表面多一層緩慢推進的隆起
+        float evoRipple = sin(p.y * 6.5 - t * 2.0 + ang * 1.5) * 0.02 * uEvolve * alive;
+
+        return scallop * rim + ringWave + beaconWave + facet + huntWave + painWave + evoRipple;
       }
 
       vec3 shapePos(vec3 p, float d) {
@@ -206,6 +220,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       uniform float uScatter;
       uniform float uBeacon;
       uniform float uHuntAttract;
+      uniform float uHurt;
+      uniform float uEvolve;
       uniform float uFade;
 
       varying vec3 vNormalW;
@@ -213,6 +229,8 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       varying vec3 vLocal;
       varying float vDisp;
       varying float vRim;
+
+      ${NOISE_GLSL}
 
       void main() {
         vec3 N = normalize(vNormalW);
@@ -284,6 +302,18 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         col += cyan * tip * uHuntAttract * 0.75;
         col += vec3(0.86, 1.0, 0.97) * mouth * uHuntAttract * 0.7;
 
+        // 進化：體表浮現更亮的金橘能量脈絡與波段
+        float evoVein = pow(0.5 + 0.5 * sin(vLocal.y * 16.0 + ang * 3.0 - uTime * 2.2), 5.0);
+        float evoBand = smoothstep(0.84, 0.99, 0.5 + 0.5 * sin(vLocal.y * 11.0 - uTime * 4.0));
+        col += mix(amber, vec3(1.0, 0.9, 0.6), 0.5) * (evoVein * 0.34 + evoBand * 0.24) * uEvolve;
+
+        // 螢光橘雨傷害：顏色變暗沉、失去螢光與濕亮，表面出現斑駁腐蝕
+        float mott = noise(vLocal * 3.6 + vec3(0.0, uTime * 0.12, 0.0));
+        float hurt = clamp(uHurt * (0.8 + 0.42 * mott), 0.0, 1.0);
+        float lum = dot(col, vec3(0.299, 0.587, 0.114));
+        vec3 dullCol = mix(vec3(lum), col, 0.16) * vec3(0.44, 0.38, 0.32) + vec3(0.008, 0.006, 0.004);
+        col = mix(col, dullCol, hurt * 0.94);
+
         float alpha = mix(0.48, 0.92, fres) + vRim * 0.045 + pulseBand * 0.025;
         alpha = mix(alpha, 0.95, uDormant);
         alpha = mix(alpha, 0.92, uBall);
@@ -310,6 +340,7 @@ export function createSlimePool({ radius = 3.2 } = {}) {
   const uniforms = {
     uTime: { value: 0 },
     uLift: { value: 0 },
+    uHurt: { value: 0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -327,6 +358,7 @@ export function createSlimePool({ radius = 3.2 } = {}) {
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uLift;
+      uniform float uHurt;
       varying vec2 vUv;
 
       ${NOISE_GLSL}
@@ -355,6 +387,11 @@ export function createSlimePool({ radius = 3.2 } = {}) {
 
         float liftFade = 1.0 - clamp(uLift, 0.0, 1.0) * 0.38;
         float alpha = (body * (0.58 + bubble * 0.16) + rim * 0.20) * liftFade;
+
+        // 被螢光橘雨侵蝕的黏液灘也跟著失去螢光、變暗沉
+        vec3 dullCol = col * vec3(0.48, 0.43, 0.38) + vec3(0.004, 0.003, 0.002);
+        col = mix(col, dullCol, clamp(uHurt, 0.0, 1.0) * 0.86);
+
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -382,6 +419,9 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
     uDrag: { value: 0 },
     uDormant: { value: 0 },
     uHide: { value: 0 },
+    uHurt: { value: 0 },
+    uPain: { value: 0 },
+    uEvolve: { value: 0 },
     uFade: { value: 1 },
   };
 
@@ -396,6 +436,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
       uniform float uPulse;
       uniform float uDrag;
       uniform float uDormant;
+      uniform float uPain;
 
       varying float vT;
       varying vec3 vN;
@@ -422,6 +463,10 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
         p.z -= pow(lower, 1.35) * uDrag * 0.65 * alive;
         p.x += sin(uTime * 4.2 - lower * 3.0) * uDrag * 0.08 * lower * alive;
 
+        // 疼痛扭動：裙緣跟著本體高頻抽動
+        p.xz *= 1.0 + sin(ang * 9.0 + uTime * 14.0 + t * 3.0) * 0.055 * uPain * lower;
+        p.y += sin(ang * 11.0 - uTime * 13.0) * 0.04 * uPain * lower;
+
         vec4 wp = modelMatrix * vec4(p, 1.0);
         vW = wp.xyz;
         vN = normalize(mat3(modelMatrix) * normal);
@@ -436,6 +481,8 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
       uniform float uPulse;
       uniform float uDormant;
       uniform float uHide;
+      uniform float uHurt;
+      uniform float uEvolve;
       uniform float uFade;
       varying float vT;
       varying vec3 vN;
@@ -457,7 +504,14 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
 
         vec3 base = mix(vec3(0.018, 0.065, 0.065), vec3(0.045, 0.145, 0.130), vT);
         vec3 col = base + glowCol * fres * 0.48 + glowCol * (0.20 + max(uPulse, 0.0) * 0.18) * (1.0 - vT);
+        col *= 1.0 + uEvolve * 0.4;
         col = mix(col, vec3(0.018, 0.020, 0.022), uDormant * 0.9);
+
+        // 螢光橘雨傷害：裙緣也變暗沉、失去光澤
+        float hurtMott = 0.75 + 0.25 * sin(ang * 5.0 + vT * 9.0 + uTime * 0.8);
+        float hurt = clamp(uHurt * hurtMott, 0.0, 1.0);
+        vec3 dullCol = col * vec3(0.44, 0.38, 0.32) + vec3(0.006, 0.004, 0.003);
+        col = mix(col, dullCol, hurt * 0.92);
 
         // 上下端都柔和羽化淡出，徹底消除接縫感；解體或縮球時隱藏
         float edgeFade = smoothstep(0.0, 0.24, vT) * smoothstep(1.0, 0.72, vT);
