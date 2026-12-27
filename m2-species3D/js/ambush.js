@@ -15,7 +15,7 @@ import * as THREE from '../vendor/three.module.js';
  *   3.90–4.40  落地：餘震消退，解除鎖定
  *
  * 只在主生物閒置／漫遊（沒有狩獵、繁殖、待機特殊動作）時才會自動觸發，
- * 也可以按「4」或點底部「撲鏡頭」按鈕主動呼叫。
+ * 也可以按「5」或點底部「撲鏡頭」按鈕主動呼叫。
  */
 
 const NOTICE_END = 0.5;
@@ -47,7 +47,7 @@ const TENTACLE_DEFS = [
   { fx: 0.6, fy: -0.14, phase: 5.4, poke: 5 },
   { fx: 0.04, fy: 0.58, phase: 0.9, poke: -1 },
 ];
-const TENTACLE_SEGMENTS = 9;
+const TENTACLE_SEGMENTS = 10;
 
 const TAU = Math.PI * 2;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -61,6 +61,20 @@ function easeInQuad(t) {
   return t * t;
 }
 
+function makeSoftGlowTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 128;
+  const g = canvas.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+  grad.addColorStop(0.25, 'rgba(255, 226, 184, 0.82)');
+  grad.addColorStop(0.55, 'rgba(255, 160, 84, 0.3)');
+  grad.addColorStop(1, 'rgba(255, 120, 40, 0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(canvas);
+}
+
 export class AmbushSystem {
   constructor({ scene, camera, creature, ripples, sparks, sound, overlay, glowTexture }) {
     this.scene = scene;
@@ -70,6 +84,7 @@ export class AmbushSystem {
     this.sparks = sparks;
     this.sound = sound;
     this.overlay = overlay;
+    this.glowTexture = glowTexture || null;
 
     this.active = false;
     this.t = 0;
@@ -117,46 +132,56 @@ export class AmbushSystem {
   _buildTentacles() {
     // 三種由深到亮的材質：根部藏在體內暗處，中段透出青綠，尖端帶橘金亮光
     const baseMat = new THREE.MeshStandardMaterial({
-      color: 0x061012,
-      emissive: 0x0b5148,
-      emissiveIntensity: 0.9,
-      roughness: 0.28,
-      metalness: 0.32,
+      color: 0x081416,
+      emissive: 0x0d5e54,
+      emissiveIntensity: 1.1,
+      roughness: 0.3,
+      metalness: 0.25,
       transparent: true,
-      opacity: 0.97,
+      opacity: 0.96,
     });
     const midMat = new THREE.MeshStandardMaterial({
-      color: 0x0a1c1c,
-      emissive: 0x1fb9a6,
-      emissiveIntensity: 1.25,
-      roughness: 0.22,
-      metalness: 0.3,
+      color: 0x0c2220,
+      emissive: 0x23d4bd,
+      emissiveIntensity: 1.5,
+      roughness: 0.24,
+      metalness: 0.25,
       transparent: true,
       opacity: 0.95,
     });
     const tipMat = new THREE.MeshStandardMaterial({
-      color: 0x1c1208,
-      emissive: 0xff9a3c,
-      emissiveIntensity: 1.6,
-      roughness: 0.2,
-      metalness: 0.22,
+      color: 0x241508,
+      emissive: 0xffa040,
+      emissiveIntensity: 2.0,
+      roughness: 0.22,
+      metalness: 0.2,
       transparent: true,
-      opacity: 0.96,
+      opacity: 0.95,
     });
     const orbMat = new THREE.MeshBasicMaterial({
-      color: 0xffd9a0,
+      color: 0xfff0d2,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.95,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       depthTest: false,
     });
-    this.tentacleMats = { baseMat, midMat, tipMat, orbMat };
+    const glowMat = new THREE.SpriteMaterial({
+      map: this.glowTexture || makeSoftGlowTexture(),
+      color: 0xffc890,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      fog: false,
+    });
+    this.tentacleMats = { baseMat, midMat, tipMat, orbMat, glowMat };
 
-    // 每節都是「起點粗、終點細」的圓錐，原點在起點、往 +Y 長 1 單位
-    const segGeo = new THREE.CylinderGeometry(0.62, 1.0, 1, 6, 1, false);
+    // 每節都是「起點粗、終點細」的圓滑圓錐，原點在起點、往 +Y 長 1 單位；相接處略重疊
+    const segGeo = new THREE.CylinderGeometry(0.72, 1.0, 1, 10, 1, true);
     segGeo.translate(0, 0.5, 0);
-    const tipGeo = new THREE.ConeGeometry(1, 1, 7, 1);
+    const tipGeo = new THREE.ConeGeometry(1, 1, 12, 1);
     tipGeo.translate(0, 0.5, 0);
     const orbGeo = new THREE.SphereGeometry(1, 12, 10);
 
@@ -165,7 +190,7 @@ export class AmbushSystem {
       const def = TENTACLE_DEFS[i];
       const segments = [];
       for (let j = 0; j < TENTACLE_SEGMENTS; j++) {
-        const mat = j < 3 ? baseMat : j < 6 ? midMat : tipMat;
+        const mat = j < 3 ? baseMat : j < 7 ? midMat : tipMat;
         const mesh = new THREE.Mesh(segGeo, mat);
         mesh.visible = false;
         mesh.frustumCulled = false;
@@ -187,24 +212,31 @@ export class AmbushSystem {
       orb.renderOrder = 12;
       this.creature.group.add(orb);
 
+      // 尖端柔光（Sprite 永遠面向鏡頭，戳到眼前時才不會變成一顆白球）
+      const glow = new THREE.Sprite(glowMat);
+      glow.visible = false;
+      glow.frustumCulled = false;
+      glow.renderOrder = 13;
+      this.creature.group.add(glow);
+
       // 預先配置貝茲曲線取樣點（每幀重複使用）
       const points = [];
       for (let j = 0; j <= TENTACLE_SEGMENTS; j++) points.push(new THREE.Vector3());
 
-      this.tentacles.push({ def, segments, cone, orb, points });
+      this.tentacles.push({ def, segments, cone, orb, glow, points });
     }
   }
 
   // ── 建構：波動光環 ────────────────────────────────────────────────
   _buildWaveRings() {
     this.waveRings = [];
-    const geo = new THREE.RingGeometry(0.86, 1.0, 72);
+    const geo = new THREE.RingGeometry(0.935, 1.0, 72);
     const total = WAVE_BURSTS.length * WAVE_DELAYS.length;
     for (let i = 0; i < total; i++) {
       const burst = Math.floor(i / WAVE_DELAYS.length);
       const k = i % WAVE_DELAYS.length;
       const mat = new THREE.MeshBasicMaterial({
-        color: (burst + k) % 2 === 0 ? 0x35ffe0 : 0xffb35c,
+        color: (burst + k) % 2 === 0 ? 0x45ffe4 : 0xffbe6e,
         transparent: true,
         opacity: 0,
         blending: THREE.AdditiveBlending,
@@ -213,8 +245,8 @@ export class AmbushSystem {
         side: THREE.DoubleSide,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      // 生物本地 +Z 面向鏡頭；放在身體前方，光環才不會被身體擋住
-      mesh.position.set(0, 0.68, 1.28);
+      // 生物本地 +Z 面向鏡頭；放在靠近身體中心處，光環由體內往外擴散
+      mesh.position.set(0, 0.68, 0.4);
       mesh.visible = false;
       mesh.frustumCulled = false;
       mesh.renderOrder = 11;
@@ -223,14 +255,15 @@ export class AmbushSystem {
         mesh,
         spawnT: WAVE_BURSTS[burst] + WAVE_DELAYS[k],
         life: WAVE_LIVES[k],
-        maxScale: 1.02 * WAVE_SCALES[k],
+        maxScale: WAVE_SCALES[k],
       });
     }
   }
 
   /** 依目前事件時間更新波動光：由中心向外擴散、變淡（除錯 seek 也能正確顯示） */
   _updateWaveRings(t, cover = null) {
-    const depth = cover ? cover.bodyR * 0.68 + 0.16 : 1.28;
+    const bodyR = cover ? cover.bodyR : 1.18;
+    const depth = bodyR * 0.32;
     const cy = cover ? cover.centerY : 0.68;
     for (const item of this.waveRings) {
       item.mesh.position.set(0, cy, depth);
@@ -240,8 +273,9 @@ export class AmbushSystem {
         continue;
       }
       item.mesh.visible = true;
-      item.mesh.scale.setScalar(0.16 + u * item.maxScale * (cover ? cover.bodyR / 1.18 : 1));
-      item.mesh.material.opacity = Math.pow(1 - u, 1.35) * 0.72;
+      // 從身體大小的 1/4 開始擴散，最大約到鏡頭半高的 1.6 倍
+      item.mesh.scale.setScalar(bodyR * (0.24 + u * (0.28 + 1.05 * item.maxScale)));
+      item.mesh.material.opacity = Math.pow(1 - u, 1.5) * 0.62;
     }
   }
 
@@ -250,17 +284,20 @@ export class AmbushSystem {
     if (blocked || this.active || this.cooldown > 0) return false;
     const c = this.creature;
     if (!c || c.ambushLock || c.dead) return false;
+    if (c.resetAnim?.active) return false;
     if (c.hunt.phase !== 'idle') return false;
     if (c.split.active) return false;
     if (c.idleAction.type !== 'none') return false;
     return true;
   }
 
-  /** 主動觸發（按鈕／按鍵 4／隨機計時共用）；成功回傳 true */
+  /** 主動觸發（按鈕／按鍵 5／隨機計時共用）；成功回傳 true */
   trigger(force = false) {
     if (!force && !this.canTrigger(false)) return false;
     if (this.active) return false;
     const c = this.creature;
+    // R 重置進化演出期間不得被打斷（連 debugSeek 的 force 也不行）
+    if (c.resetAnim?.active) return false;
     this.active = true;
     this.t = 0;
     this.phase = 'notice';
@@ -349,6 +386,7 @@ export class AmbushSystem {
       for (const seg of t.segments) seg.visible = false;
       t.cone.visible = false;
       t.orb.visible = false;
+      t.glow.visible = false;
     }
   }
 
@@ -435,8 +473,8 @@ export class AmbushSystem {
     const swayY = Math.cos(localTime * 2.2) * 0.06;
     const bulge = 1 + pokeFlash * 0.042 + Math.sin(localTime * 3.1) * 0.012;
     const scale = S * bulge;
-    // 鏡頭到身體中心的距離：身體前緣永遠留一點空間，不會穿過近裁剪面
-    const dist = bodyR * 1.24 + 0.24 - lunge;
+    // 鏡頭到身體中心的距離：整團大小約佔滿畫面、前緣永遠留一點空間不會穿過近裁剪面
+    const dist = bodyR * 2.0 + 0.3 - lunge * bodyR * 0.7;
 
     outPos
       .copy(this._camPos)
@@ -498,35 +536,39 @@ export class AmbushSystem {
       return out;
     };
 
-    const rootZ = bodyR * 0.42;
-    const zFar = camZ - 0.22;
+    // 觸手根部藏進身體內側；尖端戳向鏡頭前留一段距離，避免管身近到透視變形
+    const rootZ = bodyR * 0.4;
+    const tipGapWorld = 0.4 + bodyR * 0.16;
+    const zFar = camZ - tipGapWorld / cover.scale;
     const p0 = this._tv1;
     const p1 = this._tv2;
     const p2 = this._tv3;
 
-    this.tentacleMats.baseMat.emissiveIntensity = 0.85 + 0.2 * Math.sin(time * 3.4);
-    this.tentacleMats.midMat.emissiveIntensity = 1.2 + 0.25 * Math.sin(time * 4.1 + 1.2);
-    this.tentacleMats.tipMat.emissiveIntensity = 1.45 + 0.35 * Math.sin(time * 5.2 + 0.6);
+    this.tentacleMats.baseMat.emissiveIntensity = 1.0 + 0.2 * Math.sin(time * 3.4);
+    this.tentacleMats.midMat.emissiveIntensity = 1.4 + 0.28 * Math.sin(time * 4.1 + 1.2);
+    this.tentacleMats.tipMat.emissiveIntensity = 1.85 + 0.4 * Math.sin(time * 5.2 + 0.6);
+    this.tentacleMats.glowMat.opacity = 0.72 + 0.14 * Math.sin(time * 7.5);
 
     for (let i = 0; i < this.tentacles.length; i++) {
       const ten = this.tentacles[i];
       const def = ten.def;
       const tStart = TENTACLE_APPEAR + i * 0.045;
-      const appear = smoothstep(tStart, tStart + 0.32, t);
-      const retract = 1 - smoothstep(COVER_END - 0.28, COVER_END - 0.02, t);
+      const appear = smoothstep(tStart, tStart + 0.34, t);
+      const retract = 1 - smoothstep(COVER_END - 0.3, COVER_END - 0.04, t);
       const live = appear * retract;
-      if (live <= 0.005) {
+      if (live <= 0.008) {
         for (const seg of ten.segments) seg.visible = false;
         ten.cone.visible = false;
         ten.orb.visible = false;
+        ten.glow.visible = false;
         continue;
       }
 
       const poke = def.poke >= 0 ? this._pokePulse(t, BITE_TIMES[def.poke]) : 0;
       const pokePos = Math.max(0, poke);
-      const rest = 0.4 + 0.05 * Math.sin(time * 1.7 + def.phase) + 0.05 * Math.sin(time * 2.3 + def.phase * 1.7);
-      // ext：0 藏在體內 → 約 0.45 隱約可見 → 1 戳到鏡頭前
-      const ext = THREE.MathUtils.clamp(rest + poke * 0.66, 0, 1.04);
+      const rest = 0.42 + 0.05 * Math.sin(time * 1.7 + def.phase) + 0.04 * Math.sin(time * 2.3 + def.phase * 1.7);
+      // ext：0 藏在體內 → 慢慢滑出約 0.42 隱約可見 → 1 戳到鏡頭前；出場與收回都沿長度滑動
+      const ext = THREE.MathUtils.clamp(appear * retract * (rest + poke * 0.62), 0, 1.04);
       const zTip = rootZ + (zFar - rootZ) * ext;
 
       // 根部在身體內部、靠近中心；尖端維持在指定的螢幕位置
@@ -574,7 +616,7 @@ export class AmbushSystem {
         );
       }
 
-      const baseRad = bodyR * 0.054 * (0.72 + 0.28 * live) * (1 + pokePos * 0.12);
+      const baseRad = bodyR * 0.036 * (0.62 + 0.38 * live) * (1 + pokePos * 0.14);
       const dir = this._tv4;
       for (let j = 0; j < N; j++) {
         const seg = ten.segments[j];
@@ -588,30 +630,33 @@ export class AmbushSystem {
         }
         dir.multiplyScalar(1 / len);
         const s = j / N;
-        const rad = baseRad * (1 - s * 0.74);
+        const rad = baseRad * (1 - Math.pow(s, 0.85) * 0.8);
         seg.visible = true;
         seg.position.copy(a);
         seg.quaternion.setFromUnitVectors(UP, dir);
-        seg.scale.set(rad, len * 1.04, rad);
+        seg.scale.set(rad, len * 1.14, rad);
       }
 
-      // 尖端錐刺 + 發光點
+      // 尖端錐刺 + 發光點（大小跟著與鏡頭的距離縮放，戳到眼前仍是小光點而不是大燈泡）
       dir.subVectors(pts[N], pts[N - 1]);
       if (dir.lengthSq() < 1e-8) dir.set(0, 0, 1);
       dir.normalize();
-      const tipLen = bodyR * 0.15 * (0.65 + 0.35 * live) * (1 + pokePos * 0.35);
-      const tipRad = baseRad * 0.34 * (1 + pokePos * 0.25);
+      const tipLen = baseRad * 2.6 * (1 + pokePos * 0.7);
+      const tipRad = baseRad * 0.3 * (1 + pokePos * 0.15);
       ten.cone.visible = true;
       ten.cone.position.copy(pts[N]);
       ten.cone.quaternion.setFromUnitVectors(UP, dir);
       ten.cone.scale.set(tipRad, tipLen, tipRad);
 
+      const depthLocal = Math.max(0.05, camZ - zTip);
       ten.orb.visible = true;
-      ten.orb.position.copy(pts[N]).addScaledVector(dir, tipLen * 0.72);
-      const orbR = bodyR * 0.04 * (0.8 + 0.4 * live) * (1 + pokePos * 0.7);
-      ten.orb.scale.setScalar(orbR);
+      ten.orb.position.copy(pts[N]).addScaledVector(dir, tipLen * 0.7);
+      ten.orb.scale.setScalar(depthLocal * 0.012 * (0.8 + 0.5 * pokePos));
+      ten.glow.visible = true;
+      ten.glow.position.copy(pts[N]).addScaledVector(dir, tipLen * 0.72);
+      const glowSize = depthLocal * (0.075 + 0.05 * pokePos) * (0.7 + 0.3 * live);
+      ten.glow.scale.set(glowSize * 1.25, glowSize * 1.25, 1);
     }
-    this.tentacleMats.orbMat.opacity = 0.82 + 0.12 * Math.sin(time * 9.0);
   }
 
   _applyPose(time, t) {

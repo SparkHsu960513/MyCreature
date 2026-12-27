@@ -26,6 +26,8 @@ export class ReproduceRig {
     this.active = false;
     this.phase = 'none';
     this.center = new THREE.Vector3();
+    // 零件球中心的基準高度（R 重置進化時可依生物体型調整）
+    this.clusterY = CLUSTER_Y;
     this.phaseT = 0;
     this.flashK = 0;
 
@@ -242,9 +244,10 @@ export class ReproduceRig {
     this._to = new THREE.Vector3();
   }
 
-  /** 開始儀式：所有零件先藏起來，等待從四面八方飛入。 */
-  begin(center) {
+  /** 開始儀式：所有零件先藏起來，等待從四面八方飛入。clusterY 可覆寫零件球基準高度。 */
+  begin(center, clusterY = CLUSTER_Y) {
     this.center.copy(center);
+    this.clusterY = clusterY;
     this.active = true;
     this.phase = 'gather';
     this.phaseT = 0;
@@ -319,23 +322,24 @@ export class ReproduceRig {
     // 各階段的能量與高度
     let power = 1;
     let charge = 0;
-    let clusterY = CLUSTER_Y;
+    const baseY = this.clusterY;
+    let clusterY = baseY;
     let flash = 0;
 
     if (phase === 'gather') {
       power = THREE.MathUtils.smoothstep(p, 0.01, 0.28);
       charge = p * 0.32;
-      clusterY = CLUSTER_Y - 0.15 + p * 0.28 + Math.sin(time * 2.2) * 0.03;
+      clusterY = baseY - 0.15 + p * 0.28 + Math.sin(time * 2.2) * 0.03;
     } else if (phase === 'channel') {
       power = 1;
       charge = 0.32 + 0.68 * THREE.MathUtils.smoothstep(p, 0, 1);
-      clusterY = CLUSTER_Y + 0.13 + p * 0.16 + Math.sin(time * 3.4) * 0.035;
+      clusterY = baseY + 0.13 + p * 0.16 + Math.sin(time * 3.4) * 0.035;
     } else if (phase === 'birth') {
       this.flashK += dt / 0.9;
       const k = Math.min(1, this.flashK);
       power = 1 - THREE.MathUtils.smoothstep(k, 0, 0.72);
       charge = 1;
-      clusterY = CLUSTER_Y + 0.28;
+      clusterY = baseY + 0.28;
       flash = Math.pow(1 - k, 1.6);
     }
 

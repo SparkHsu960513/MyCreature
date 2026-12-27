@@ -23,6 +23,11 @@ import { AmbushSystem } from './js/ambush.js';
 const canvas = document.getElementById('scene');
 const fade = document.getElementById('fade');
 const soundToggle = document.getElementById('sound-toggle');
+const about = document.getElementById('about');
+const aboutToggle = document.getElementById('about-toggle');
+const aboutPanel = document.getElementById('about-panel');
+// R 重置進化「變身」演出時的全畫面白閃疊層
+const transformFlashEl = document.getElementById('impact-white');
 
 const renderer = new THREE.WebGLRenderer({
   canvas,
@@ -151,10 +156,21 @@ const debris = new FloatingDebris({ materials: ruins.materials, glowTexture, see
 scene.add(debris.group);
 const impactDust = new DustBurst(scene, glowTexture);
 let fallShake = 0;
-debris.onImpact = (position) => {
+debris.onImpact = (position, info) => {
   impactDust.burst(position, 64, { scale: 1.7, radius: 1.6 });
   impactDust.burst(position, 26, { scale: 2.1, radius: 1.0, lift: 1.4 });
   fallShake = 0.62;
+  // 落點在畫面深處：依相對鏡頭的水平位置定位、距離衰減與延遲，補上爆炸聲
+  const dx = position.x - camera.position.x;
+  const dz = position.z - camera.position.z;
+  const distance = Math.hypot(dx, dz);
+  creatureSound.debrisImpact({
+    pan: THREE.MathUtils.clamp(dx / 26, -0.85, 0.85),
+    distance,
+    size: info?.size ?? 1,
+    speed: info?.speed ?? 8,
+    kind: info?.kind ?? 'concrete',
+  });
 };
 
 // 讓主要結構投影子；小型裝飾與極遠方剪影圖層不投影以節省效能，並凍結靜態廢墟矩陣
@@ -301,16 +317,47 @@ soundToggle?.addEventListener('click', async () => {
   const enabled = await creatureSound.toggle();
   soundToggle.textContent = enabled ? '聲音：開' : '聲音：關';
   soundToggle.setAttribute('aria-pressed', String(enabled));
+  soundToggle.title = enabled ? '點一下關閉聲音' : '點一下開啟聲音';
 });
 
-// 底部按鈕與鍵盤 1／2／3 共用同一套狀態切換
+// 左上角 About：收合式說明面板（生物設定、環境與機制）
+const aboutChevron = aboutToggle?.querySelector('.about-chevron');
+function setAboutOpen(open) {
+  if (!about || !aboutToggle || !aboutPanel) return;
+  about.classList.toggle('open', open);
+  aboutToggle.setAttribute('aria-expanded', String(open));
+  aboutPanel.setAttribute('aria-hidden', String(!open));
+  if (aboutChevron) aboutChevron.textContent = open ? '−' : '+';
+}
+aboutToggle?.addEventListener('click', () => {
+  setAboutOpen(!about.classList.contains('open'));
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!about?.classList.contains('open')) return;
+  if (!about.contains(event.target)) setAboutOpen(false);
+});
+
+// 底部按鈕與鍵盤 1–5 共用同一套入口：
+//   1 解體／2 冬眠／3 誘捕（狀態切換）；4 繁殖；5 撲鏡頭
 const actionButtons = Array.from(document.querySelectorAll('#keys button'));
+const KEY_ACTIONS = {
+  '1': 'disassemble',
+  '2': 'hibernate',
+  '3': 'attract',
+  '4': 'reproduce',
+  '5': 'ambush',
+};
+
+function runAction(action) {
+  if (action === 'ambush') ambush.trigger();
+  else if (action === 'reproduce') creature.triggerSplit();
+  else creature.startIdleAction(action);
+  syncActionButtons();
+}
+
 for (const button of actionButtons) {
   button.addEventListener('click', () => {
-    const action = button.dataset.action;
-    if (action === 'ambush') ambush.trigger();
-    else creature.startIdleAction(action);
-    syncActionButtons();
+    runAction(button.dataset.action);
     button.blur();
   });
 }
@@ -322,6 +369,12 @@ function syncActionButtons() {
     if (type === 'ambush') {
       button.classList.toggle('active', ambush.active);
       button.setAttribute('aria-pressed', String(ambush.active));
+      continue;
+    }
+    if (type === 'reproduce') {
+      const active = creature.split.active;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
       continue;
     }
     let active = a.type === type;
@@ -375,6 +428,15 @@ function syncVitalUI() {
   let note;
   if (creature.dead) {
     note = '解體中・等待下一個體接班';
+  } else if (creature.resetAnim?.active) {
+    const ra = creature.resetAnim;
+    if (ra.phase === 'charge') note = '變身中・零件匯聚蓄光';
+    else if (ra.phase === 'channel') note = '變身中・能量注入零件球';
+    else if (ra.phase === 'scatter') note = '變身中・解放解體';
+    else if (ra.birthP > 0) note = '變身中・重新聚合最小個體';
+    else note = '變身中・零件再聚與能量匯聚';
+  } else if (creature.resetAnim?.phase === 'done') {
+    note = '變身完成・新的最小個體誕生';
   } else if (creature.rainExposure > 0.08) {
     note = creature.dormantPower > 0.62
       ? '地底休眠中・隔絕橘雨侵蝕'
@@ -447,10 +509,11 @@ canvas.addEventListener('pointerdown', (event) => {
 
   if (event.button !== 0 && event.pointerType === 'mouse') return;
 
-  // 先檢查是不是點在牠身上：點生物 = 分裂，點地面 = 移動
+  // 先檢查是不是點在牠身上：點生物 = 繁殖，點地面 = 移動
   setRay(event);
   if (creature.hitTest(raycaster)) {
     creature.triggerSplit();
+    syncActionButtons();
     lastCommand = performance.now();
     return;
   }
@@ -479,16 +542,29 @@ canvas.addEventListener('pointerup', releasePointer);
 canvas.addEventListener('pointercancel', releasePointer);
 window.addEventListener('blur', () => releasePointer());
 
-// 快捷鍵 1 / 2 / 3：按一次進入該狀態，再按一次離開（狀態切換，不會自動輪替）
+// 快捷鍵 1–5 與 R：
+//   1／2／3 按一次進入該狀態、再按一次離開（狀態切換）；
+//   4 繁殖（與左鍵點生物、底部按鈕相同入口）；5 撲鏡頭單次事件；
+//   R 播放重置進化「變身」：零件匯聚蓄光 → 能量注入零件球 → 零件塌縮爆閃、生物解體 →
+//     零件再聚＋能量再注入 → 白閃變身完成，重新聚合成 0 階、0.72 倍的新最小個體
+//     （全程鏡頭推近、震動、閃光與分段音效，沒有環狀特效）。
 window.addEventListener('keydown', (event) => {
   if (event.repeat) return;
-  if (event.key === '1') creature.startIdleAction('disassemble');
-  else if (event.key === '2') creature.startIdleAction('hibernate');
-  else if (event.key === '3') creature.startIdleAction('attract');
-  else if (event.key === '4') {
-    ambush.trigger();
-    syncActionButtons();
+  if (event.key === 'Escape' && about?.classList.contains('open')) {
+    setAboutOpen(false);
+    return;
   }
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const tag = event.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || event.target?.isContentEditable) return;
+  if (event.key === 'r' || event.key === 'R') {
+    creature.resetEvolution();
+    syncActionButtons();
+    syncVitalUI();
+    return;
+  }
+  const action = KEY_ACTIONS[event.key];
+  if (action) runAction(action);
 });
 
 window.addEventListener(
@@ -501,7 +577,16 @@ window.addEventListener(
   { passive: false }
 );
 // TEMP-DEBUG（截圖驗證用，完成後移除）
-if (new URLSearchParams(location.search).has('debug')) { window.__creature = creature; window.__life = life; window.__sound = creatureSound; window.__weather = weather; window.__ambush = ambush; }
+if (new URLSearchParams(location.search).has('debug')) {
+  window.__creature = creature;
+  window.__life = life;
+  window.__sound = creatureSound;
+  window.__weather = weather;
+  window.__ambush = ambush;
+  window.__debris = debris;
+  window.__actions = { runAction, syncActionButtons };
+  window.__about = { setAboutOpen };
+}
 
 // ── 視窗縮放 ──────────────────────────────────────────────────────────
 function onResize() {
@@ -517,6 +602,7 @@ const clock = new THREE.Clock();
 
 let firstFrame = true;
 let lastStrikeCount = 0;
+let lastTransformFlash = '0';
 
 // 鏡頭只左右跟隨；深度（Z）保持固定，生物往內走時鏡頭留在原地
 const camFocus = new THREE.Vector3(0, 0, 0.8);
@@ -557,9 +643,11 @@ function animate() {
     creature.setWeather(weather.state);
     creature.update(dt, time);
     creatureSound.setWeather(weather.state);
-    // 背景落石砸出火堆時，火焰環境音跟著變旺
+    // 背景落石砸出火堆時，依火堆剩餘熱度把火焰層與爆裂聲拉高（燃燒聲跟著火勢慢慢退去）
+    let burnHeat = 0;
+    for (const fire of debris.crashFires || []) burnHeat += Math.max(0, 1 - fire.life);
     creatureSound.setEnvironment({
-      fire: 1 + Math.min(1.4, (debris.crashFires?.length || 0) * 0.4),
+      fire: 1 + Math.min(2.6, burnHeat * 1.4),
       arc: 1 + Math.min(0.8, (creature.health < 0.25 && !creature.dead ? 0.4 : 0)),
     });
     creatureSound.update(dt);
@@ -598,6 +686,56 @@ function animate() {
     ruins.updateGrass(time, creature.pos, grassPush, 2.4 + grownRadius * 1.6);
   }
 
+  // ── R 重置進化「變身」：全畫面白閃、鏡頭拉近與衝擊震動 ─────────────
+  const ra = creature.resetAnim;
+  const transformFlash = ra.phase !== 'none' ? THREE.MathUtils.clamp(ra.screenFlash || 0, 0, 0.9) : 0;
+  if (transformFlashEl) {
+    const flashText = transformFlash > 0.003 ? transformFlash.toFixed(3) : '0';
+    if (flashText !== lastTransformFlash) {
+      lastTransformFlash = flashText;
+      transformFlashEl.style.opacity = flashText;
+    }
+  }
+  let transformKick = 0; // 正值 = 鏡頭拉近，負值 = 解放時往外彈開
+  let transformShake = 0;
+  if (ra.phase === 'charge') {
+    // 零件匯聚蓄光：鏡頭慢慢逼近，帶著高頻細顫
+    const e = THREE.MathUtils.smoothstep(ra.p, 0.05, 1);
+    transformKick = 0.1 * e;
+    transformShake = 0.025 * ra.p * (0.6 + 0.4 * Math.sin(time * 58)) + 0.012 * ra.flash;
+  } else if (ra.phase === 'channel') {
+    // 能量注入：鏡頭持續推近，震動隨充能變強
+    const e = THREE.MathUtils.smoothstep(ra.p, 0, 1);
+    transformKick = THREE.MathUtils.lerp(0.1, 0.19, e);
+    transformShake = 0.03 + 0.04 * e + 0.015 * Math.sin(time * 44);
+  } else if (ra.phase === 'scatter') {
+    // 解放：鏡頭先被震開再回彈
+    transformKick = 0.19 - 0.26 * (1 - Math.exp(-ra.p * 12));
+    transformShake = 0.26 * Math.exp(-ra.p * 7);
+  } else if (ra.phase === 'reform') {
+    if (ra.birthP > 0) {
+      // 變身完成：零件塌縮、碎片吸回，鏡頭重震一下
+      const c = ra.birthP;
+      transformKick = 0.2 + 0.05 * (1 - Math.exp(-c * 6));
+      transformShake = 0.34 * Math.exp(-c * 5);
+    } else if (ra.p < 0.33) {
+      // 零件再聚：鏡頭從彈開的位置回穩
+      const e = THREE.MathUtils.smoothstep(ra.p / 0.33, 0, 1);
+      transformKick = THREE.MathUtils.lerp(-0.07, 0.04, e);
+      transformShake = 0.08 * (1 - e);
+    } else {
+      // 能量再注入：鏡頭再次推近
+      const e = THREE.MathUtils.smoothstep((ra.p - 0.33) / 0.34, 0, 1);
+      transformKick = THREE.MathUtils.lerp(0.04, 0.2, e);
+      transformShake = 0.025 + 0.03 * e;
+    }
+  } else if (ra.phase === 'done') {
+    // 變身後的餘韻：鏡頭與震動平滑回落
+    const d = ra.afterP ?? 0;
+    transformKick = 0.24 * Math.exp(-d * 4.6);
+    transformShake = 0.14 * Math.exp(-d * 9);
+  }
+
   // ── 鏡頭：只跟 X 軸（左右），Z 深度固定；滾輪改變遠近與俯角 ─────
   camFocus.x += (creature.pos.x - camFocus.x) * (1 - Math.exp(-rawDt * 1.7));
   camFocus.z = CAM_Z_BASE;
@@ -608,7 +746,7 @@ function animate() {
 
   // 進化變大時鏡頭稍微拉遠，讓整隻主體仍留在畫面裡
   const growthPull = 1 + Math.max(0, creature.feedScale - 1) * 0.3;
-  const camDist = 12.6 * viewZoom * growthPull;
+  const camDist = 12.6 * viewZoom * growthPull * (1 - transformKick);
   const camH = 3.0 + 2.6 * viewZoom * growthPull;
   const lookH = 3.3 + 0.35 * (1 - (viewZoom - 0.55) / 1.3);
 
@@ -630,6 +768,11 @@ function animate() {
   // 撲鏡頭事件的鏡頭震動與側傾
   shakeX += ambush.shakeX;
   shakeY += ambush.shakeY;
+  // R 重置進化「變身」的鏡頭震動（與撲鏡頭疊加，不會互相蓋掉）
+  if (transformShake > 0.0005) {
+    shakeX += Math.sin(time * 67) * transformShake;
+    shakeY += Math.cos(time * 53) * transformShake * 0.8;
+  }
 
   camera.position.set(camFocus.x + driftX + shakeX, camH + driftY + shakeY, camFocus.z + camDist);
   camera.lookAt(camFocus.x + 0.06 * Math.sin(time * 0.08) + shakeX * 0.3, lookH, camFocus.z - 0.8);

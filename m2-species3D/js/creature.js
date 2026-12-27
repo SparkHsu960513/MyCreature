@@ -2,6 +2,7 @@ import * as THREE from '../vendor/three.module.js';
 import { Gear } from './gear.js';
 import { HuntRig } from './hunt.js';
 import { ReproduceRig } from './reproduce.js';
+import { TransformRig } from './effects.js';
 import { createSlimeBody, createSlimePool, createSlimeSkirt, makeRadialTexture } from './slime.js';
 
 const TAU = Math.PI * 2;
@@ -21,6 +22,23 @@ const BASE_BODY_SCALE = 0.72;
 const EVOLUTION_SCALE_STEP = 0.58;
 // 死亡解體後停留多久才接班（秒）
 const DEATH_HANDOFF_DELAY = 3.6;
+// R 重置進化「變身」演出（秒）——沿用繁殖儀式的零件與能量語彙（但沒有環狀物）：
+//   charge  金屬零件從四面八方飛來、生物蓄光閃爍
+//   channel 三道光束把能量灌進零件球、零件越轉越快
+//   scatter 零件塌縮成爆閃（解放）＋生物解體四散
+//   reform  零件再次匯聚＋能量注入＋塌縮（變身完成），碎片沿原路吸回並聚成新的最小個體
+//   done    新個體誕生的餘暉（resetAnim.active 已為 false，只剩閃光與鏡頭回落）
+const RESET_CHARGE_TIME = 1.15;
+const RESET_CHANNEL_TIME = 1.0;
+const RESET_SCATTER_TIME = 0.95;
+const RESET_REFORM_GATHER_TIME = 0.72;
+const RESET_REFORM_CHANNEL_TIME = 0.82;
+const RESET_REFORM_BIRTH_TIME = 0.78;
+const RESET_REFORM_TIME = RESET_REFORM_GATHER_TIME + RESET_REFORM_CHANNEL_TIME + RESET_REFORM_BIRTH_TIME;
+const RESET_GATHER_A = RESET_REFORM_GATHER_TIME / RESET_REFORM_TIME;
+const RESET_CHANNEL_A = (RESET_REFORM_GATHER_TIME + RESET_REFORM_CHANNEL_TIME) / RESET_REFORM_TIME;
+const RESET_DONE_TIME = 0.85;
+const RESET_TOTAL_TIME = RESET_CHARGE_TIME + RESET_CHANNEL_TIME + RESET_SCATTER_TIME + RESET_REFORM_TIME;
 
 function lerpAngle(a, b, t) {
   let d = ((b - a + Math.PI) % TAU) - Math.PI;
@@ -124,6 +142,25 @@ export class SlimeCreature {
       burstT: 0,
       sleepTimer: 1.4,
     };
+    // R 重置進化（一次性演出，不屬於待機切換）：charge → channel → scatter → reform → done
+    // 演出期間由 resetAnim 接管 scatter/ball/體型，結束那一刻才把進化數值歸零。
+    this.resetAnim = {
+      active: false,
+      phase: 'none', // 'none' | 'charge' | 'channel' | 'scatter' | 'reform' | 'done'
+      t: 0,
+      p: 0,            // 目前相位內的進度 0..1（驅動 TransformRig／ReproduceRig）
+      flash: 0,        // 平滑的閃光包絡 0..1
+      flicker: 0,      // 加上高頻明滅後實際送進 shader 的值 0..1
+      fromScale: BASE_BODY_SCALE,
+      birthP: 0,       // reform 後段「變身完成」進度 0..1（之前為 0）
+      releaseDone: false,
+      channel2Started: false,
+      afterT: 0,       // done 餘暉計時
+      afterP: 1,       // done 餘暉進度 0..1
+      screenFlash: 0,  // 主畫面白閃疊層強度（main.js 讀取）
+      sparkTimer: 0,
+      total: RESET_TOTAL_TIME,
+    };
     this.dormantPower = 0;
     this.ballPower = 0;
     this.scatterPower = 0;
@@ -202,6 +239,9 @@ export class SlimeCreature {
     // 吸引／托拽時整隻往前傾倒的姿態（0 = 平常、越大越前傾）
     this.huntLean = 0;
     this.huntRig = new HuntRig(scene, glowTexture);
+    // R 重置進化的「變身」特效台：閃光（星芒、光刃、光柱）＋零件與能量匯聚（沿用繁殖儀式）
+    this.transformRig = new TransformRig(scene, glowTexture);
+    this.transformPartsRig = new ReproduceRig(scene, glowTexture);
 
     // ── 軀體容器 ────────────────────────────────────────────────────
     this.group = new THREE.Group();
@@ -1450,6 +1490,8 @@ export class SlimeCreature {
 
   setDestination(x, z, { isDrag = false } = {}) {
     if (this.dead) return;
+    // R 重置進化演出期間不接受移動指令，避免打斷聚合
+    if (this.resetAnim.active) return;
     // 解體狀態下先快速重組，再走到玩家點的位置（不會瞬間把零件收回去）
     if (this.idleAction.type === 'disassemble') {
       const a = this.idleAction;
@@ -1494,6 +1536,7 @@ export class SlimeCreature {
   hitTest(raycaster) {
     if (this.dead) return false;
     if (this.split.active) return false;
+    if (this.resetAnim.active) return false;
     if (this.idleAction.type === 'disassemble') return false;
     return raycaster.intersectObjects([this.body.mesh, this.skirt.mesh], false).length > 0;
   }
@@ -1506,6 +1549,7 @@ export class SlimeCreature {
   triggerSplit() {
     if (this.dead) return false;
     if (this.ambushLock) return false;
+    if (this.resetAnim.active) return false;
     if (this.split.active || this.split.cooldown > 0) return false;
 
     this._abortHunt();
@@ -1536,6 +1580,368 @@ export class SlimeCreature {
     this.reproduceRig.begin(this.split.center);
     this.sound?.reproduce('start');
     return true;
+  }
+
+  /**
+   * R 鍵：重置進化「變身」演出——像繁殖儀式一樣先讓金屬零件從四面八方匯聚、
+   * 把能量注入零件球，再於爆閃中解放解體；接著零件再次匯聚、能量灌入，
+   * 碎片沿原路吸回，在白閃中變身成 0 階、0.72 倍的新最小個體。
+   * 全程只有零件、能量光束、閃光與火花，沒有任何環狀特效。
+   * 演出期間鎖住狩獵、繁殖、待機行為、移動與淋雨傷害；
+   * 真正的進化數值（已吃獵物、進化階段、體型、三階配件）會在聚合完成那一刻才歸零。
+   * 不改變生命值、位置或目前的天氣。
+   */
+  resetEvolution() {
+    if (this.dead || this.ambushLock || this.resetAnim.active) return false;
+
+    this._abortHunt();
+    if (this.split.active) this._cancelSplitForDeath();
+    if (this.idleAction.type !== 'none') this._abortIdleAction();
+    this.pendingMove = null;
+    this.userTarget = null;
+    this.noticeTimer = 0;
+    this.target.copy(this.pos);
+    this.state = 'idle';
+    this.idleTimer = 1e6;
+    this.vel.multiplyScalar(0.08);
+
+    // 收掉其他姿態的殘留，讓蓄光與零件匯聚從完整身體開始
+    this.dormantPower = 0;
+    this.beaconPower = 0;
+    this.ambushPower = 0;
+    this.waveShape = 0;
+    this.scatterOffset = 0;
+    this.scatterPower = 0;
+    this.ballPower = 0;
+    this.hibernatePulse.active = false;
+    for (const ring of this.hibernatePulseRings) ring.visible = false;
+    this.huntRig.hideAll();
+
+    const a = this.resetAnim;
+    a.active = true;
+    a.phase = 'charge';
+    a.t = 0;
+    a.p = 0;
+    a.flash = 0;
+    a.flicker = 0;
+    a.fromScale = this.feedScale;
+    a.birthP = 0;
+    a.releaseDone = false;
+    a.channel2Started = false;
+    a.afterT = 0;
+    a.afterP = 1;
+    a.screenFlash = 0;
+    a.sparkTimer = 0.04;
+
+    // 碎片在演出期間發光，讓解體與吸回像一團能量
+    for (const s of this.shards) s.mesh.material.emissiveIntensity = 1.5;
+
+    // 第一輪零件匯聚：零件球懸在生物頭頂
+    this.transformPartsRig.begin(
+      this._tmpV1.set(this.pos.x, 0, this.pos.z),
+      1.55 + 0.85 * a.fromScale
+    );
+
+    this.sound?.transform?.('charge');
+    return true;
+  }
+
+  _updatePartsRig(dt, time, phase, p, originY) {
+    const from = this._tmpV1.set(this.pos.x, originY, this.pos.z);
+    this.transformPartsRig.update(dt, time, { phase, p, from });
+  }
+
+  /** R 重置進化「變身」狀態機（由 update() 每幀呼叫）。 */
+  _updateResetAnim(dt, time) {
+    const a = this.resetAnim;
+    if (a.phase === 'none') return;
+
+    // 變身完成的餘暉：新個體已可操作，閃光慢慢退去
+    if (a.phase === 'done') {
+      a.t += dt;
+      a.afterT += dt;
+      a.afterP = Math.min(1, a.afterT / RESET_DONE_TIME);
+      a.flicker *= Math.exp(-dt * 4.2);
+      a.screenFlash = 0;
+      if (a.afterP >= 1) {
+        a.phase = 'none';
+        a.flicker = 0;
+      }
+      this._updateResetRig(dt, time);
+      return;
+    }
+
+    if (!a.active) {
+      this._updateResetRig(dt, time);
+      return;
+    }
+
+    a.t += dt;
+    const t = a.t;
+
+    // 演出期間持續收掉其他姿態權重，避免休眠／誘捕／撲鏡頭殘影干擾
+    const miscFade = Math.exp(-dt * 8);
+    this.dormantPower *= miscFade;
+    this.beaconPower *= miscFade;
+    this.ambushPower *= miscFade;
+    this.waveShape *= miscFade;
+
+    if (a.phase === 'charge') {
+      // 蓄光：零件從四面八方飛入的同時，生物高頻閃爍、越來越亮
+      const p = Math.min(1, t / RESET_CHARGE_TIME);
+      a.p = p;
+      a.flash = 0.28 + 0.72 * THREE.MathUtils.smoothstep(p, 0, 1);
+      const gate = Math.sin(t * TAU * (5.6 + p * 5.6) - 0.4) > -0.12 ? 1 : 0.1;
+      a.flicker = a.flash * gate;
+      a.screenFlash = 0.02 + 0.07 * a.flicker * (0.3 + 0.7 * p);
+      this.scatterOffset = 0;
+      this.scatterPower = 0;
+      this.ballPower = 0;
+      this.wobble = Math.max(this.wobble, 0.25 + p * 0.5);
+
+      // 蓄光時體表噴出火花；越接近解放越密
+      a.sparkTimer -= dt;
+      if (a.sparkTimer <= 0) {
+        a.sparkTimer = 0.11 - p * 0.06;
+        const bp = this._tmpV1.set(this.pos.x, 0.78 * this.feedScale, this.pos.z);
+        this.sparks?.burst(bp, Math.random() < 0.5 ? 0x9dfff0 : 0xffd58a, 2 + Math.round(p * 3));
+      }
+
+      this._updatePartsRig(dt, time, 'gather', p, 0.95 * this.feedScale);
+      if (t >= RESET_CHARGE_TIME) {
+        a.phase = 'channel';
+        a.t = 0;
+        a.p = 0;
+        this.sound?.transform?.('channel');
+      }
+      this._updateResetRig(dt, time);
+      return;
+    }
+
+    if (a.phase === 'channel') {
+      // 能量注入：三道光束從生物核心匯入零件球，零件越轉越快，閃爍拉到最高頻
+      const p = Math.min(1, t / RESET_CHANNEL_TIME);
+      a.p = p;
+      a.flash = 0.9 + 0.1 * p;
+      const gate = Math.sin(t * TAU * (11.5 + p * 7.0) - 0.4) > -0.08 ? 1 : 0.16;
+      a.flicker = a.flash * gate;
+      a.screenFlash = 0.03 + 0.09 * p * p * (0.5 + 0.5 * Math.sin(t * 36));
+      this.scatterOffset = 0;
+      this.scatterPower = 0;
+      this.ballPower = 0;
+      this.wobble = Math.max(this.wobble, 0.5 + p * 0.5);
+
+      a.sparkTimer -= dt;
+      if (a.sparkTimer <= 0) {
+        a.sparkTimer = 0.075 - p * 0.028;
+        const bp = this._tmpV1.set(this.pos.x, 0.95 * this.feedScale, this.pos.z);
+        this.sparks?.burst(bp, Math.random() < 0.5 ? 0x9dfff0 : 0xffd58a, 2 + Math.round(p * 3));
+        const cy = this.transformPartsRig.clusterY;
+        this.sparks?.burst(
+          this._tmpV1.set(
+            this.pos.x + (Math.random() - 0.5) * 0.5,
+            cy + (Math.random() - 0.5) * 0.4,
+            this.pos.z + (Math.random() - 0.5) * 0.5
+          ),
+          Math.random() < 0.5 ? 0x8ff8ff : 0xffc46b,
+          2 + Math.round(p * 3)
+        );
+      }
+
+      this._updatePartsRig(dt, time, 'channel', p, 0.95 * this.feedScale);
+      if (t >= RESET_CHANNEL_TIME) {
+        // 能量充滿 → 零件塌縮成爆閃，生物同步解放解體
+        a.phase = 'scatter';
+        a.t = 0;
+        a.p = 0;
+        a.flash = 1;
+        a.flicker = 1;
+        this._resetScatterBurst();
+      }
+      this._updateResetRig(dt, time);
+      return;
+    }
+
+    // 解放之後閃光快速退去
+    a.flash *= Math.exp(-dt * 8);
+    a.flicker = a.flash;
+
+    if (a.phase === 'scatter') {
+      const p = Math.min(1, t / RESET_SCATTER_TIME);
+      a.p = p;
+      this.scatterOffset = 1 - Math.pow(1 - p, 2.6);
+      this.scatterPower = THREE.MathUtils.smoothstep(p, 0, 0.12);
+      this.ballPower = 0;
+      a.screenFlash = p < 0.28 ? 0.58 * Math.pow(1 - p / 0.28, 2.2) : 0;
+      this.wobble = Math.max(this.wobble, 0.35 * (1 - p));
+      // 零件塌縮爆閃（ReproduceRig 的 birth 階段，flashK 自行隨 dt 推進）
+      this._updatePartsRig(dt, time, 'birth', p, 0.42 * a.fromScale);
+      if (p >= 1) {
+        a.phase = 'reform';
+        a.t = 0;
+        a.p = 0;
+        a.birthP = 0;
+        a.releaseDone = false;
+        a.channel2Started = false;
+        this.scatterOffset = 1;
+        this.scatterPower = 1;
+        this.ballPower = 0;
+        // 第二輪零件匯聚：以最小個體的位置為中心
+        this.transformPartsRig.begin(
+          this._tmpV1.set(this.pos.x, 0, this.pos.z),
+          1.78
+        );
+        this.sound?.transform?.('gather');
+      }
+    } else if (a.phase === 'reform') {
+      const p = Math.min(1, t / RESET_REFORM_TIME);
+      a.p = p;
+
+      if (p < RESET_GATHER_A) {
+        // ① 零件再次從四面八方的地面與半空飛來，聚成零件球
+        const gp = p / RESET_GATHER_A;
+        a.birthP = 0;
+        this.scatterOffset = 1;
+        this.scatterPower = 1;
+        this.ballPower = 0;
+        a.flash = 0;
+        a.flicker = 0;
+        a.screenFlash = 0;
+        this._updatePartsRig(dt, time, 'gather', gp, 0.42 * a.fromScale);
+        a.sparkTimer -= dt;
+        if (a.sparkTimer <= 0) {
+          a.sparkTimer = 0.16;
+          const cy = this.transformPartsRig.clusterY;
+          this.sparks?.burst(
+            this._tmpV1.set(
+              this.pos.x + (Math.random() - 0.5) * 0.6,
+              cy + (Math.random() - 0.5) * 0.4,
+              this.pos.z + (Math.random() - 0.5) * 0.6
+            ),
+            Math.random() < 0.5 ? 0x8ff8ff : 0xffc46b,
+            2
+          );
+        }
+      } else if (p < RESET_CHANNEL_A) {
+        // ② 三道光束再次把能量灌進零件球，零件高速旋轉收緊
+        const cp = (p - RESET_GATHER_A) / (RESET_CHANNEL_A - RESET_GATHER_A);
+        a.birthP = 0;
+        this.scatterOffset = 1;
+        this.scatterPower = 1;
+        this.ballPower = 0;
+        a.flash = 0;
+        a.flicker = 0;
+        a.screenFlash = 0.03 * cp * cp;
+        this.wobble = Math.max(this.wobble, 0.3 + cp * 0.3);
+        if (!a.channel2Started) {
+          a.channel2Started = true;
+          this.sound?.transform?.('channel');
+        }
+        this._updatePartsRig(dt, time, 'channel', cp, 0.42 * a.fromScale);
+      } else {
+        // ③ 變身完成：零件塌縮爆閃，碎片沿原路吸回，新個體在光中破繭而出
+        const bp = Math.min(1, (p - RESET_CHANNEL_A) / (1 - RESET_CHANNEL_A));
+        a.birthP = bp;
+        if (!a.releaseDone) {
+          a.releaseDone = true;
+          this._resetReleaseBurst();
+        }
+        const e = bp * bp * (3 - 2 * bp);
+        this.scatterOffset = 1 - e;
+        this.scatterPower = 1 - e * 0.94;
+        this.ballPower = Math.min(0.92, e * 0.92);
+        const shrink = THREE.MathUtils.smoothstep(bp, 0, 0.9);
+        this.feedScale = THREE.MathUtils.lerp(a.fromScale, BASE_BODY_SCALE, shrink);
+        a.flicker = (0.45 + 0.55 * Math.pow(1 - bp, 1.4)) * (0.86 + 0.14 * Math.sin(t * 60));
+        a.flash = a.flicker;
+        a.screenFlash = 0.66 * Math.pow(1 - bp, 2.2);
+        this.wobble = Math.max(this.wobble, 0.42 * e);
+        this._updatePartsRig(dt, time, 'birth', bp, 0.42 * this.feedScale);
+      }
+
+      if (p >= 1) this._finishResetEvolution();
+    }
+
+    this._updateResetRig(dt, time);
+  }
+
+  _updateResetRig(dt, time) {
+    // 閃光中心跟著 bodyHolder 的高度與縮球高度走
+    const scale = this.feedScale;
+    const coreY = (0.96 + this.ballPower * 0.26) * scale;
+    this.transformRig.update(dt, time, this.resetAnim, this.pos.x, this.pos.z, scale, coreY);
+  }
+
+  /** 解放瞬間：零件塌縮爆閃＋火花（不用任何環狀衝擊波）。 */
+  _resetScatterBurst() {
+    this.sound?.transform?.('burst');
+    const cy = this.transformPartsRig.clusterY ?? 1.95;
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0xeaffff, 30);
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0x8ff8ff, 22);
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0xffc46b, 18);
+    const body = this._tmpV1.set(this.pos.x, 0.78 * this.feedScale, this.pos.z);
+    this.sparks?.burst(body, 0x35ffe0, 22);
+    this.sparks?.burst(body, 0xffd58a, 16);
+    this.sparks?.burst(body, 0xeaffff, 12);
+  }
+
+  /** 變身完成爆閃：零件塌縮與碎片吸回同時炸出大量火花（不用任何環狀衝擊波）。 */
+  _resetReleaseBurst() {
+    this.sound?.transform?.('release');
+    const cy = this.transformPartsRig.clusterY ?? 1.95;
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0xeaffff, 34);
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0x9dfff0, 24);
+    this.sparks?.burst(this._tmpV1.set(this.pos.x, cy, this.pos.z), 0xffd58a, 22);
+    const body = this._tmpV1.set(this.pos.x, 0.9 * Math.max(BASE_BODY_SCALE, this.feedScale), this.pos.z);
+    this.sparks?.burst(body, 0xeaffff, 24);
+    this.sparks?.burst(body, 0xffd58a, 18);
+  }
+
+  /** 聚合完成：這一刻才把進化數值歸零，用 0 階、0.72 倍的新個體破繭而出。 */
+  _finishResetEvolution() {
+    const a = this.resetAnim;
+
+    this.evoBaseScale = BASE_BODY_SCALE;
+    this.feedTarget = BASE_BODY_SCALE;
+    this.feedScale = BASE_BODY_SCALE;
+    this.feedPulse = 0;
+    this.evoFlash = 1;
+    this.mealsEaten = 0;
+    this.evolutionStage = 0;
+    for (const tier of this.evoTiers) {
+      tier.scale = 0;
+      tier.group.visible = false;
+    }
+    for (const s of this.shards) s.mesh.material.emissiveIntensity = 0.85;
+    this.transformPartsRig.end();
+
+    a.active = false;
+    a.phase = 'done';
+    a.t = 0;
+    a.p = 0;
+    a.flash = 0;
+    a.flicker = 0.42; // 新個體帶著一層白光，於 done 餘暉中慢慢退去
+    a.birthP = 1;
+    a.releaseDone = false;
+    a.afterT = 0;
+    a.afterP = 0;
+    a.screenFlash = 0;
+
+    // 保留一點球化與散射權重，讓 _updateIdleAction 的 none 分支把它們快速淡出
+    this.scatterOffset = 0;
+    this.scatterPower = 0.05;
+    this.ballPower = 0.9;
+
+    this.landSquash = Math.max(this.landSquash, 1.0);
+    this.wobble = Math.max(this.wobble, 0.95);
+    this.pulsePhase = 0.25;
+    this.state = 'idle';
+    this.idleTimer = 1.6 + Math.random() * 1.2;
+
+    this.sound?.evolve?.(0, false);
+    const bp = this._tmpV1.set(this.pos.x, 0.86 * BASE_BODY_SCALE, this.pos.z);
+    this.sparks?.burst(bp, 0xffd58a, 16);
+    this.sparks?.burst(bp, 0x9dfff0, 12);
   }
 
   /** 把一根單位長度的圓柱拉成 from→to 的纜線。 */
@@ -1571,6 +1977,7 @@ export class SlimeCreature {
   startIdleAction(type) {
     if (this.dead) return false;
     if (this.ambushLock) return false;
+    if (this.resetAnim.active) return false;
     if (this.split.active) return false;
     const a = this.idleAction;
 
@@ -1737,6 +2144,17 @@ export class SlimeCreature {
   _updateIdleAction(dt, time, busy) {
     const a = this.idleAction;
 
+    // R 重置進化演出期間：scatter / ball / 體型由 _updateResetAnim 接管，
+    // 這裡只收斂其他姿態數值，避免 busy 分支把演出中的散射權重淡掉。
+    if (this.resetAnim.active) {
+      const fade = Math.exp(-dt * 6.0);
+      this.dormantPower *= fade;
+      this.beaconPower *= fade;
+      this.ambushPower *= fade;
+      this.waveShape *= fade;
+      return;
+    }
+
     // 發波的肢體動作只在 attract 時驅動；其餘時間平滑收回
     if (a.type !== 'attract') {
       this.waveShape *= Math.exp(-dt * 6);
@@ -1840,26 +2258,6 @@ export class SlimeCreature {
           }
         }
       }
-
-      // 四散黏液碎片：先拋物線飛出，再落到地面躺好
-      const k = this.scatterOffset;
-      const showShards = k > 0.02;
-      for (const s of this.shards) {
-        s.mesh.visible = showShards;
-        if (!showShards) continue;
-
-        const arc = Math.sin(k * Math.PI) * s.arc;
-        const slide = 0.07 * k * (1 - k);
-        const rest = k > 0.98 ? 0 : 1;
-        s.mesh.position.set(
-          s.land.x * k + Math.sin(time * 1.9 + s.phase) * slide,
-          s.land.y * k + arc + Math.cos(time * 1.5 + s.phase) * 0.006 * rest,
-          s.land.z * k + Math.cos(time * 1.7 + s.phase) * slide
-        );
-        s.mesh.rotation.x = s.spinX * k + Math.sin(time * 0.8 + s.phase) * 0.05 * rest;
-        s.mesh.rotation.y = s.spinY * k;
-        s.mesh.scale.setScalar(s.baseScale * Math.min(1, 0.3 + k * 1.1));
-      }
     } else if (a.type === 'hibernate') {
       this.ballPower *= Math.exp(-dt * 6);
       this.scatterPower *= Math.exp(-dt * 6);
@@ -1952,6 +2350,35 @@ export class SlimeCreature {
       if (this.beaconPower > 0.2 && a.mode !== 'exit') {
         this.preyHerd?.attractByWave(this.pos.x, this.pos.z, 17.0, 2.9, dt);
       }
+    }
+  }
+
+  /**
+   * 四散黏液碎片：先拋物線飛出，再落到地面躺好。
+   * 手動解體（idleAction.type === 'disassemble'）與 R 重置進化演出共用同一組散射動畫。
+   */
+  _updateScatterShards(time) {
+    const k = this.scatterOffset;
+    const showShards = k > 0.02;
+    const glowing = this.resetAnim.active;
+    for (const s of this.shards) {
+      s.mesh.visible = showShards;
+      if (!showShards) continue;
+
+      s.mesh.material.emissiveIntensity = glowing
+        ? 1.35 + 0.45 * Math.sin(time * 9 + s.phase * 2.2)
+        : 0.85;
+      const arc = Math.sin(k * Math.PI) * s.arc;
+      const slide = 0.07 * k * (1 - k);
+      const rest = k > 0.98 ? 0 : 1;
+      s.mesh.position.set(
+        s.land.x * k + Math.sin(time * 1.9 + s.phase) * slide,
+        s.land.y * k + arc + Math.cos(time * 1.5 + s.phase) * 0.006 * rest,
+        s.land.z * k + Math.cos(time * 1.7 + s.phase) * slide
+      );
+      s.mesh.rotation.x = s.spinX * k + Math.sin(time * 0.8 + s.phase) * 0.05 * rest;
+      s.mesh.rotation.y = s.spinY * k;
+      s.mesh.scale.setScalar(s.baseScale * Math.min(1, 0.3 + k * 1.1));
     }
   }
 
@@ -2087,6 +2514,7 @@ export class SlimeCreature {
       h.cooldown -= dt;
       if (
         !this.ambushLock &&
+        !this.resetAnim.active &&
         h.cooldown <= 0 &&
         this.preyHerd &&
         this.state === 'idle' &&
@@ -2500,7 +2928,8 @@ export class SlimeCreature {
     this.punchAge += dt;
 
     const disassembling = this.idleAction.type === 'disassemble';
-    const sheltered = this.dormantPower > 0.62 || disassembling || this.ambushLock;
+    const resetting = this.resetAnim.active;
+    const sheltered = this.dormantPower > 0.62 || disassembling || resetting || this.ambushLock;
 
     if (this.dead) {
       this.rainExposure *= Math.exp(-dt * 5);
@@ -2514,7 +2943,7 @@ export class SlimeCreature {
     const raw = sheltered ? 0 : this.weatherRain;
     this.rainExposure += (raw - this.rainExposure) * (1 - Math.exp(-dt * 4.5));
 
-    const takingDamage = this.rainExposure > 0.06 && this.invulnTimer <= 0 && !disassembling;
+    const takingDamage = this.rainExposure > 0.06 && this.invulnTimer <= 0 && !disassembling && !resetting;
     if (takingDamage) {
       const before = this.health;
       this.health = Math.max(0, this.health - RAIN_DAMAGE_PER_SEC * this.rainExposure * dt);
@@ -2524,7 +2953,7 @@ export class SlimeCreature {
         this._dieFromRain();
         return;
       }
-    } else if (this.rainExposure < 0.05 && !disassembling) {
+    } else if (this.rainExposure < 0.05 && !disassembling && !resetting) {
       // 雨停後緩慢修復（RULES.md：雨後養分修補）
       this.health = Math.min(1, this.health + dt * 0.022);
       this.punchClock = Math.min(this.punchClock, 0.16);
@@ -2534,7 +2963,7 @@ export class SlimeCreature {
     const targetHurt = Math.max(damage, this.rainExposure * 0.42);
     this.hurtVisual += (targetHurt - this.hurtVisual) * (1 - Math.exp(-dt * 2.8));
 
-    const targetPain = disassembling
+    const targetPain = disassembling || resetting
       ? 0
       : Math.max(damage * 0.92, this.rainExposure * 0.6) * (this.invulnTimer > 0 ? 0.25 : 1);
     this.painPower += (targetPain - this.painPower) * (1 - Math.exp(-dt * 4.2));
@@ -2675,6 +3104,23 @@ export class SlimeCreature {
     this.reproduceRig.end();
     this.splitSeam.visible = false;
 
+    const ra = this.resetAnim;
+    ra.active = false;
+    ra.phase = 'none';
+    ra.t = 0;
+    ra.p = 0;
+    ra.flash = 0;
+    ra.flicker = 0;
+    ra.birthP = 0;
+    ra.releaseDone = false;
+    ra.channel2Started = false;
+    ra.afterT = 0;
+    ra.afterP = 1;
+    ra.screenFlash = 0;
+    this.transformRig.update(0, 0, ra, this.pos.x, this.pos.z, this.feedScale, 0.96 * this.feedScale);
+    this.transformPartsRig.end();
+    for (const s of this.shards) s.mesh.material.emissiveIntensity = 0.85;
+
     this.group.position.set(x, 0, z);
     this.group.quaternion.identity();
     this.group.scale.setScalar(1);
@@ -2694,14 +3140,16 @@ export class SlimeCreature {
   update(dt, time) {
     const b = this.bounds;
 
-    // 先跑「分裂」、「狩獵」與「待機特殊動作」的狀態機
+    // 先跑「分裂」、「狩獵」、「R 重置進化」與「待機特殊動作」的狀態機
     this._updateSplit(dt, time);
     this._updateHunt(dt, time);
+    this._updateResetAnim(dt, time);
 
     const hunting = this.hunt.phase !== 'idle';
-    const busy = hunting || this.split.active || this.ambushLock;
+    const busy = hunting || this.split.active || this.ambushLock || this.resetAnim.active;
     if (this.ambushLock) this.state = 'idle';
     this._updateIdleAction(dt, time, busy);
+    this._updateScatterShards(time);
     this._updateBeaconWaves(dt);
     this._updateRainDamage(dt, time);
 
@@ -2768,7 +3216,7 @@ export class SlimeCreature {
       this.vel.multiplyScalar(Math.exp(-dt * 2.6));
       this.pulsePhase += dt * (this.dormantPower > 0.3 ? 0.4 : 1.9);
       targetPulse = Math.sin(this.pulsePhase) * 0.26 * (1 - this.dormantPower * 0.9);
-      if (this.idleAction.type === 'none') {
+      if (this.idleAction.type === 'none' && !this.resetAnim.active) {
         this.idleTimer -= dt;
         if (this.idleTimer <= 0) this.pickTarget();
 
@@ -3014,8 +3462,11 @@ export class SlimeCreature {
       }
     }
 
-    // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹；整組軀體（含體內齒輪、腺體）一起放大
-    this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.0));
+    // 吸食後的體型成長（平滑逼近目標）與吞嚥鼓脹；整組軀體（含體內齒輪、腺體）一起放大。
+    // R 重置進化演出期間體型由 _updateResetAnim 控制縮小，這裡不插值以免打架。
+    if (!this.resetAnim.active) {
+      this.feedScale += (this.feedTarget - this.feedScale) * (1 - Math.exp(-dt * 2.0));
+    }
     this.feedPulse *= Math.exp(-dt * 3.5);
     const grow = this.feedScale + this.feedPulse;
     this.bodyHolder.scale.setScalar(grow);
@@ -3127,6 +3578,10 @@ export class SlimeCreature {
       0,
       1
     );
+    // R 重置進化的高頻閃爍（0..1）：同步餵給軀體、裙緣與腳下黏液灘
+    // done 階段新個體仍帶著一層白光慢慢退去，所以 phase 不等於 none 都送進 shader
+    const resetFlash = this.resetAnim.phase !== 'none' ? this.resetAnim.flicker : 0;
+    this.body.uniforms.uFlash.value = resetFlash;
 
     this.skirt.uniforms.uTime.value = time;
     this.skirt.uniforms.uWalk.value = speedNorm;
@@ -3146,9 +3601,11 @@ export class SlimeCreature {
     this.skirt.uniforms.uHurt.value = this.hurtVisual;
     this.skirt.uniforms.uPain.value = this.painPower;
     this.skirt.uniforms.uEvolve.value = evolveVisual;
+    this.skirt.uniforms.uFlash.value = resetFlash;
 
     this.pool.uniforms.uTime.value = time;
     this.pool.uniforms.uHurt.value = this.hurtVisual;
+    this.pool.uniforms.uFlash.value = resetFlash;
     // 休眠是沉入地底，不是被抬起來，所以黏液灘不再跟著升高。
     this.pool.uniforms.uLift.value = THREE.MathUtils.clamp(
       this.bob * 3.5 + this.scatterPower * 0.85 + this.ballPower * 0.6,
@@ -3157,8 +3614,12 @@ export class SlimeCreature {
     );
 
     // 齒輪隨水母每次收縮噴射同步加速咬合；冬眠時停轉、解體時飛散翻滾
+    const resetPhase = this.resetAnim.phase;
+    const resetSpin = resetPhase === 'charge' || resetPhase === 'channel'
+      ? 3.4 * (0.4 + this.resetAnim.flash)
+      : 0;
     const preSpinBoost =
-      this.idleAction.type === 'disassemble' && this.idleAction.t < 0.55 ? 4.2 : 0;
+      (this.idleAction.type === 'disassemble' && this.idleAction.t < 0.55 ? 4.2 : 0) + resetSpin;
     // 繁殖時齒輪加速咬合，像把機械能量整個催起來
     const reproSpin =
       this.split.active
@@ -3291,11 +3752,15 @@ export class SlimeCreature {
       THREE.MathUtils.smoothstep(this.ballPower, 0.18, 0.55),
       THREE.MathUtils.smoothstep(this.dormantPower, 0.12, 0.5)
     );
-    const evoGlowScale = (0.35 + 0.65 * evolveVisual) * (1 - this.hurtVisual * 0.72);
+    const evoGlowScale = (0.35 + 0.65 * evolveVisual) * (1 - this.hurtVisual * 0.72) * (1 + resetFlash * 2.2);
     for (const mat of this.evoMaterials) {
       mat.emissiveIntensity = mat.userData.baseGlow * evoGlowScale;
     }
-    this.evoMatGlow.opacity = THREE.MathUtils.clamp(0.55 + 0.4 * evolveVisual - this.hurtVisual * 0.4, 0.12, 0.96);
+    this.evoMatGlow.opacity = THREE.MathUtils.clamp(
+      0.55 + 0.4 * evolveVisual - this.hurtVisual * 0.4 + resetFlash * 0.4,
+      0.12,
+      0.98
+    );
     for (let i = 0; i < this.evoTiers.length; i++) {
       const tier = this.evoTiers[i];
       const target = this.evolutionStage > i ? 1 : 0;
@@ -3317,7 +3782,8 @@ export class SlimeCreature {
       (1 - this.ambushPower * 0.62) *
       (1 - this.hurtVisual * 0.72) *
       (1 + reproGlow * 0.55) *
-      (1 + evolveVisual * 0.45);
+      (1 + evolveVisual * 0.45) *
+      (1 + resetFlash * 1.6);
     const breathe = 1 + Math.sin(time * 2.0) * 0.12 + this.thrustPower * 0.14;
     for (let i = 0; i < this.glands.length; i++) {
       const g = this.glands[i];
@@ -3333,8 +3799,8 @@ export class SlimeCreature {
       g.light.position.copy(g.orb.position);
 
       g.orb.scale.setScalar(pulse * (1 - this.dormantPower * 0.45));
-      g.halo.scale.setScalar(g.base * pulse * 1.15 * (1 - this.dormantPower * 0.75));
-      g.halo.material.opacity = 0.55 * glowFactor;
+      g.halo.scale.setScalar(g.base * pulse * 1.15 * (1 - this.dormantPower * 0.75) * (1 + resetFlash * 0.35));
+      g.halo.material.opacity = Math.min(1, 0.55 * glowFactor);
       g.light.intensity = (2.2 + Math.sin(time * 2.4 + i * 1.7) * 0.8 + this.thrustPower * 0.9) * glowFactor;
     }
 

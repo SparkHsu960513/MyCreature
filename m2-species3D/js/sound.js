@@ -59,26 +59,31 @@ export class CreatureSound {
     if (!this.context) {
       const AudioContext = window.AudioContext || window.webkitAudioContext;
       if (!AudioContext) return false;
-      this.context = new AudioContext();
-      this._buildGraph();
+      try {
+        this.context = new AudioContext();
+        this._buildGraph();
+      } catch (err) {
+        console.warn('音訊初始化失敗，聲音維持關閉', err);
+        this.context = null;
+        this.enabled = false;
+        return false;
+      }
     }
 
+    // 先同步翻轉狀態，再排音量與 resume；快速連點也不會因非同步競態而卡在錯誤狀態
+    this.enabled = !this.enabled;
+    const now = this.context.currentTime;
+    this.master.gain.cancelScheduledValues(now);
     if (this.enabled) {
-      this.enabled = false;
-      const now = this.context.currentTime;
-      this.master.gain.cancelScheduledValues(now);
+      this.master.gain.setTargetAtTime(0.85, now, 0.2);
+      const resumed = this.context.resume?.();
+      if (resumed?.catch) resumed.catch(() => {});
+    } else {
       this.master.gain.setTargetAtTime(0, now, 0.14);
       this.dormant = false;
       this.attracting = false;
-      return false;
     }
-
-    await this.context.resume();
-    this.enabled = true;
-    const now = this.context.currentTime;
-    this.master.gain.cancelScheduledValues(now);
-    this.master.gain.setTargetAtTime(0.85, now, 0.2);
-    return true;
+    return this.enabled;
   }
 
   // ── 音訊鏈 ──────────────────────────────────────────────────────────
@@ -354,7 +359,7 @@ export class CreatureSound {
   /** main.js 可依場景事件調整常駐環境層（例如落石火堆變多時 fire 提高）。 */
   setEnvironment({ rumble, fire, arc } = {}) {
     if (rumble !== undefined) this.envTarget.rumble = Math.max(0, Math.min(2.5, rumble));
-    if (fire !== undefined) this.envTarget.fire = Math.max(0, Math.min(2.5, fire));
+    if (fire !== undefined) this.envTarget.fire = Math.max(0, Math.min(4, fire));
     if (arc !== undefined) this.envTarget.arc = Math.max(0, Math.min(2.5, arc));
   }
 
@@ -471,7 +476,7 @@ export class CreatureSound {
     this._envCrackleTimer -= dt * (0.55 + this.envTarget.fire * 0.75);
     if (this._envCrackleTimer <= 0) {
       this._envCrackleTimer = 0.16 + Math.random() * (this.envTarget.fire > 1.35 ? 0.42 : 0.95);
-      this._envFireCrackle(Math.min(1.6, this.envTarget.fire));
+      this._envFireCrackle(Math.min(2.1, 0.75 + this.envTarget.fire * 0.55));
     }
     const storm = t.storm || 0;
     this._envArcTimer -= dt * (0.55 + this.envTarget.arc * 0.55 + storm * 0.85);
@@ -641,6 +646,163 @@ export class CreatureSound {
     }
     void start;
     this.lastThunder = { arrive, vol, pan, distance: dist };
+  }
+
+  /**
+   * 軌道殘骸撞擊地面的爆炸聲（全部即時合成）：
+   *   高頻脆裂 → 低頻大鼓般的主爆與次低頻下潛 → 火球呼嘯 →
+   *   碎石／金屬回彈碎響 → 沿廢墟回蕩的兩波低頻餘震。
+   * distance（公尺）會讓聲音延遲抵達並衰減；size、speed、kind 調整規模與音色。
+   * 這是環境事件音，不使用長笛語彙；落地後的持續燃燒聲由常駐火焰層負責。
+   */
+  debrisImpact({ pan = 0, distance = 40, size = 1, speed = 10, kind = 'concrete' } = {}) {
+    if (!this.enabled || !this.context) return;
+    const ctx = this.context;
+    const dist = Math.max(0, distance);
+    const arrive = Math.min(0.45, dist / 343);
+    const atten = 1 / (1 + dist / 95);
+    const scale = Math.max(0.7, Math.min(1.8, size));
+    const speedFactor = Math.max(0.8, Math.min(1.2, speed / 12));
+    const vol = (0.55 + scale * 0.28) * speedFactor * (0.55 + atten * 0.75);
+    const p = Math.max(-0.9, Math.min(0.9, pan));
+
+    // 1. 撞擊瞬間的高頻脆裂
+    this._noiseVoice({
+      duration: 0.07 + Math.random() * 0.05,
+      volume: 0.24 * vol,
+      delay: arrive,
+      attack: 0.002,
+      filterType: 'bandpass',
+      frequency: 1900 + Math.random() * 900,
+      endFrequency: 520,
+      q: 0.65,
+      wet: 0.34,
+      pan: p,
+    });
+
+    // 2. 主爆：低頻噪音從厚變悶
+    this._noiseVoice({
+      duration: 1.15 + Math.random() * 0.35,
+      volume: 0.36 * vol,
+      delay: arrive + 0.006,
+      attack: 0.012,
+      filterType: 'lowpass',
+      frequency: 1500,
+      endFrequency: 110,
+      q: 0.72,
+      wet: 0.48,
+      pan: p * 0.75,
+    });
+
+    // 3. 次低頻下潛：兩顆低頻正弦撐出爆炸的「胸口震動」
+    this._tone({
+      frequency: 76 + Math.random() * 18,
+      endFrequency: 25,
+      duration: 2.0 + Math.random() * 0.4,
+      volume: 0.2 * vol,
+      type: 'triangle',
+      filter: 150,
+      filterEnd: 60,
+      delay: arrive + 0.012,
+      attack: 0.015,
+      wet: 0.25,
+      pan: p * 0.5,
+    });
+    this._tone({
+      frequency: 48 + Math.random() * 8,
+      endFrequency: 21,
+      duration: 2.7 + Math.random() * 0.5,
+      volume: 0.15 * vol,
+      type: 'sine',
+      filter: 95,
+      delay: arrive + 0.03,
+      attack: 0.04,
+      wet: 0.22,
+    });
+
+    // 4. 貼地低頻衝擊（噪音）
+    this._noiseVoice({
+      duration: 1.5 + Math.random() * 0.4,
+      volume: 0.26 * vol,
+      delay: arrive + 0.01,
+      attack: 0.03,
+      filterType: 'lowpass',
+      frequency: 220,
+      endFrequency: 46,
+      q: 0.9,
+      wet: 0.3,
+    });
+
+    // 5. 火球向外翻滾的呼嘯
+    this._noiseVoice({
+      duration: 1.25 + Math.random() * 0.35,
+      volume: 0.15 * vol,
+      delay: arrive + 0.05,
+      attack: 0.09,
+      filterType: 'bandpass',
+      frequency: 980,
+      endFrequency: 160,
+      q: 0.75,
+      wet: 0.5,
+      pan: p * 0.6,
+    });
+
+    // 6. 碎石與剝落物回彈：一連串短促、左右散開的碎響
+    const bits = 7 + Math.floor(Math.random() * 5);
+    for (let i = 0; i < bits; i++) {
+      this._noiseVoice({
+        duration: 0.02 + Math.random() * 0.055,
+        volume: (0.026 + Math.random() * 0.04) * vol,
+        delay: arrive + 0.05 + Math.random() * 0.78,
+        attack: 0.002,
+        filterType: 'bandpass',
+        frequency: 320 + Math.random() * 2100,
+        q: 1.5,
+        wet: 0.34,
+        pan: Math.max(-1, Math.min(1, p + (Math.random() - 0.5) * 0.95)),
+      });
+    }
+    // 樓體或鋼板折斷的金屬撞擊
+    if (kind === 'building' || kind === 'steel') {
+      const clanks = kind === 'building' ? 2 : 1;
+      for (let i = 0; i < clanks; i++) {
+        this._metal({
+          base: 170 + Math.random() * 280,
+          duration: 0.32 + Math.random() * 0.28,
+          volume: 0.034 * vol,
+          delay: arrive + 0.08 + Math.random() * 0.34,
+          wet: 0.44,
+          pan: Math.max(-1, Math.min(1, p + (Math.random() - 0.5) * 0.5)),
+        });
+      }
+    }
+
+    // 7. 沿廢墟回蕩的兩波低頻餘震
+    for (let i = 0; i < 2; i++) {
+      this._noiseVoice({
+        duration: 2.2 + Math.random() * 1.4,
+        volume: (0.12 - i * 0.03) * vol,
+        delay: arrive + 0.28 + i * 0.42,
+        attack: 0.22,
+        filterType: 'lowpass',
+        frequency: 120 - i * 15,
+        endFrequency: 48,
+        q: 0.86,
+        wet: 0.62,
+        pan: Math.max(-1, Math.min(1, p * 0.6 + (Math.random() - 0.5) * 0.3)),
+      });
+    }
+
+    this.lastDebrisImpact = {
+      arrive,
+      vol,
+      pan: p,
+      distance: dist,
+      size: scale,
+      speed: speedFactor,
+      kind,
+      at: ctx.currentTime,
+    };
   }
 
   /** 生成殘響用的 impulse response：左右各自獨立的噪音，隨時間變暗、變小。 */
@@ -1641,6 +1803,73 @@ export class CreatureSound {
     } else if (mode === 'reform') {
       this._flute({ frequency: 392, endFrequency: 261.63, duration: 1.1, volume: 0.022, attack: 0.14, breath: 0.32, wet: 0.82 });
       this._flute({ frequency: 659.25, endFrequency: 523.25, duration: 0.9, volume: 0.008, delay: 0.12, attack: 0.2, breath: 0.28, wet: 0.9, pan: 0.26 });
+    }
+  }
+
+  /**
+   * R 重置進化「變身」音效：跟 disassemble 的手動解體分開，讓 R 有一整套自己的聲音身分。
+   *   charge 蓄光閃爍（上升滑音＋越來越密的顫音）
+   *   burst 解放解體（低頻爆音＋氣流炸開＋高音笛）
+   *   cocoon 懸浮凝聚（玻璃般長笛和聲＋空氣振動）
+   *   gather 螺旋吸聚（加速上升的音階＋吸氣噪音）
+   *   release 變身完成（低頻落槌＋明亮大和弦＋晶體琶音）
+   */
+  transform(mode) {
+    if (!this.enabled) return;
+
+    if (mode === 'charge') {
+      // 蓄光：低音往上爬、高音閃爍越來越亮、氣流越來越尖
+      this._flute({ frequency: 146.83, endFrequency: 392, duration: 0.98, volume: 0.03, attack: 0.2, breath: 0.42, wet: 0.7, vibratoRate: 6.6, vibratoDepth: 0.02 });
+      this._flute({ frequency: 293.66, endFrequency: 783.99, duration: 0.86, volume: 0.015, delay: 0.12, attack: 0.22, breath: 0.36, wet: 0.84, pan: 0.26, vibratoRate: 8.2, vibratoDepth: 0.025 });
+      const ticks = [783.99, 987.77, 1174.66, 1567.98, 1975.53];
+      for (let i = 0; i < ticks.length; i++) {
+        this._flute({ frequency: ticks[i], duration: 0.34, volume: 0.007 + i * 0.0016, delay: 0.2 + i * 0.15, attack: 0.05, breath: 0.34, wet: 0.9, pan: i % 2 === 0 ? -0.32 : 0.32, vibratoRate: 9 + i });
+      }
+      this._tone({ frequency: 55, endFrequency: 82.41, duration: 0.95, volume: 0.035, attack: 0.35, filter: 260, wet: 0.12 });
+      this._noiseVoice({ duration: 0.95, volume: 0.012, attack: 0.55, frequency: 380, endFrequency: 4200, q: 1.1, wet: 0.18, rate: 1.1 });
+    } else if (mode === 'channel') {
+      // 能量注入：三道光束般層層升起的長笛和聲＋嗡嗡低鳴＋逐漸變尖的氣流
+      this._flute({ frequency: 261.63, endFrequency: 523.25, duration: 0.95, volume: 0.024, attack: 0.3, breath: 0.38, wet: 0.8, vibratoRate: 7.2, vibratoDepth: 0.025 });
+      this._flute({ frequency: 392, endFrequency: 783.99, duration: 0.88, volume: 0.014, delay: 0.08, attack: 0.28, breath: 0.36, wet: 0.9, pan: 0.26, vibratoRate: 8.4, vibratoDepth: 0.03 });
+      this._flute({ frequency: 587.33, endFrequency: 1174.66, duration: 0.82, volume: 0.01, delay: 0.16, attack: 0.26, breath: 0.34, wet: 0.94, pan: -0.26, vibratoRate: 9.2, vibratoDepth: 0.03 });
+      this._flute({ frequency: 1046.5, duration: 0.8, volume: 0.007, delay: 0.3, attack: 0.28, breath: 0.36, wet: 0.96, pan: 0.36 });
+      this._tone({ frequency: 65.41, endFrequency: 130.81, duration: 0.98, volume: 0.034, attack: 0.45, filter: 520, filterEnd: 180, wet: 0.14 });
+      this._noiseVoice({ duration: 0.92, volume: 0.018, attack: 0.7, frequency: 420, endFrequency: 3600, q: 1.5, wet: 0.2, rate: 1.2 });
+    } else if (mode === 'burst') {
+      // 解放：低頻炸開、氣流橫掃、高音短笛像玻璃碎裂
+      this._tone({ frequency: 130.81, endFrequency: 36.71, duration: 0.72, volume: 0.075, attack: 0.008, filter: 520, filterEnd: 120, wet: 0.18 });
+      this._noiseVoice({ duration: 0.5, volume: 0.055, attack: 0.004, frequency: 3600, endFrequency: 420, q: 0.7, wet: 0.22, rate: 1 });
+      this._flute({ frequency: 1046.5, endFrequency: 392, duration: 0.5, volume: 0.028, attack: 0.02, breath: 0.54, wet: 0.72, pan: 0.2 });
+      this._flute({ frequency: 783.99, endFrequency: 261.63, duration: 0.62, volume: 0.022, delay: 0.03, attack: 0.025, breath: 0.5, wet: 0.76, pan: -0.24 });
+      this._fluteChord([261.63, 392, 587.33, 783.99, 1046.5], { duration: 1.2, volume: 0.012, spread: 0.055, attack: 0.03, breath: 0.3, wet: 0.9 });
+    } else if (mode === 'cocoon') {
+      // 光繭：懸浮的玻璃和聲與緩慢呼吸的空氣聲
+      this._choir({ notes: [329.63, 493.88, 659.25, 987.77], duration: 0.72, volume: 0.022, delay: 0.02, wet: 0.72, attack: 0.16 });
+      this._flute({ frequency: 659.25, endFrequency: 698.46, duration: 0.55, volume: 0.014, attack: 0.14, breath: 0.4, wet: 0.88, pan: 0.2, vibratoRate: 7.4, vibratoDepth: 0.02 });
+      this._flute({ frequency: 987.77, duration: 0.5, volume: 0.008, delay: 0.14, attack: 0.12, breath: 0.36, wet: 0.94, pan: -0.28 });
+      this._noiseVoice({ duration: 0.52, volume: 0.014, attack: 0.16, frequency: 900, endFrequency: 2600, q: 1.4, wet: 0.22 });
+    } else if (mode === 'gather') {
+      // 吸聚：一串越來越快、越來越高的音階往中心灌入
+      const arp = [261.63, 329.63, 392, 523.25, 659.25, 783.99, 987.77, 1174.66, 1567.98, 1975.53];
+      let t = 0;
+      for (let i = 0; i < arp.length; i++) {
+        this._flute({ frequency: arp[i], endFrequency: arp[i] * 1.04, duration: 0.34 + i * 0.015, volume: 0.008 + i * 0.0014, delay: t, attack: 0.03, breath: 0.36, wet: 0.84, pan: i % 2 === 0 ? -0.34 : 0.34, vibratoRate: 7 + i * 0.5 });
+        t += 0.155 * Math.pow(0.86, i);
+      }
+      this._flute({ frequency: 196, endFrequency: 587.33, duration: 1.12, volume: 0.024, attack: 0.5, breath: 0.4, wet: 0.76, vibratoRate: 8.6, vibratoDepth: 0.03 });
+      this._noiseVoice({ duration: 1.05, volume: 0.026, attack: 0.82, frequency: 300, endFrequency: 5200, q: 1.6, wet: 0.2, rate: 1.1 });
+      this._tone({ frequency: 49, endFrequency: 98, duration: 1.05, volume: 0.04, attack: 0.7, filter: 420, wet: 0.12 });
+    } else if (mode === 'release') {
+      // 變身完成：低頻落槌、明亮大和弦、晶體琶音同時炸開
+      this._tone({ frequency: 98, endFrequency: 32.7, duration: 0.95, volume: 0.085, attack: 0.008, filter: 640, filterEnd: 140, wet: 0.2 });
+      this._noiseVoice({ duration: 0.85, volume: 0.05, attack: 0.005, frequency: 5200, endFrequency: 520, q: 0.7, wet: 0.24 });
+      this._fluteChord([261.63, 329.63, 392, 523.25, 659.25, 783.99, 1046.5], { duration: 2.6, volume: 0.02, spread: 0.045, attack: 0.035, breath: 0.26, wet: 0.92, panSpread: 0.7 });
+      const sparkles = [1046.5, 1318.51, 1567.98, 1975.53, 2349.32, 2637.02];
+      for (let i = 0; i < sparkles.length; i++) {
+        this._flute({ frequency: sparkles[i], duration: 1.2 + i * 0.16, volume: 0.008, delay: 0.05 + i * 0.07, attack: 0.06, breath: 0.34, wet: 0.94, pan: i % 2 === 0 ? 0.42 : -0.42, vibratoRate: 6 + i * 0.3 });
+      }
+      this._flute({ frequency: 392, endFrequency: 1046.5, duration: 0.9, volume: 0.026, attack: 0.04, breath: 0.44, wet: 0.78 });
+      this._choir({ notes: [261.63, 392, 523.25, 783.99], duration: 1.8, volume: 0.02, delay: 0.08, wet: 0.78, attack: 0.1 });
     }
   }
 

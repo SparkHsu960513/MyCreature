@@ -23,6 +23,7 @@ export class FloatingDebris {
     this.onImpact = null;
     this.rand = makeRandom(seed);
     const rand = this.rand;
+    this._tmpCorner = new THREE.Vector3();
 
     // 沿用廢墟材質；萬一沒傳進來，至少不要整個掛掉
     materials = materials ?? {};
@@ -32,14 +33,18 @@ export class FloatingDebris {
     for (let i = 0; i < count; i++) {
       const chunk = new THREE.Group();
       const kind = rand();
+      let kindName = 'concrete';
 
       if (kind < 0.44) {
         this._concreteChunk(chunk, rand, materials);
       } else if (kind < 0.62) {
+        kindName = 'soil';
         this._soilClod(chunk, rand, materials);
       } else if (kind < 0.9) {
+        kindName = 'building';
         this._buildingChunk(chunk, rand, materials);
       } else {
+        kindName = 'steel';
         this._steelPlate(chunk, rand, materials);
       }
 
@@ -71,15 +76,28 @@ export class FloatingDebris {
         fallSpeed: 0,
         fallStart: new THREE.Vector3(),
         fallDrift: new THREE.Vector3(),
+        kind: kindName,
         landTimer: 0,
         landed: false,
         fadeMaterials: null,
-        fadeStart: 0.95,
-        fadeDuration: 2.8,
+        // 落地、傾倒固定後先在原地停留一段時間，再慢慢淡出（火堆會繼續燒）
+        fadeStart: 2.6,
+        fadeDuration: 2.4,
         streak: null,
+        streakInner: null,
         plasma: null,
         trailTimer: 0,
         crashPos: new THREE.Vector3(),
+        // 本體（排除尾焰／電漿）的本地包圍盒與墜落、傾倒姿態
+        localBox: null,
+        fallLowest: 0,
+        toppleFrom: new THREE.Quaternion(),
+        toppleTo: new THREE.Quaternion(),
+        toppleTime: 0,
+        toppleDuration: 0.85,
+        restSettled: false,
+        landPos: new THREE.Vector3(),
+        restPos: new THREE.Vector3(),
       });
     }
 
@@ -416,7 +434,6 @@ export class FloatingDebris {
     const h = range(rand, 7.5, 13.5);
     const d = range(rand, 3.0, 5.6);
     const floors = 5 + Math.floor(rand() * 5);
-    parent.userData.groundOffset = h * 0.5;
 
     const facade = materials?.facade ?? new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.92 });
     const concrete = materials?.concrete ?? facade;
@@ -491,12 +508,50 @@ export class FloatingDebris {
     parent.add(panel);
   }
 
+  /** 量測殘骸本體（排除尾焰、電漿等特效子物件）在 chunk 本地座標的包圍盒。 */
+  _measureBodyBox(item) {
+    const box = new THREE.Box3();
+    const tmp = new THREE.Box3();
+    item.chunk.traverse((obj) => {
+      if (obj === item.chunk || obj.userData?.fxTrail) return;
+      if (!obj.isMesh || !obj.geometry) return;
+      const geo = obj.geometry;
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      if (!geo.boundingBox) return;
+      obj.updateMatrix();
+      tmp.copy(geo.boundingBox).applyMatrix4(obj.matrix);
+      box.union(tmp);
+    });
+    item.localBox = box;
+    return box;
+  }
+
+  /** 目前姿態下，本體包圍盒最低點相對 chunk 原點的 y 偏移（負值代表在原點下方）。 */
+  _lowestWorldY(item, quaternion = item.chunk.quaternion, scale = item.chunk.scale.x) {
+    const box = item.localBox;
+    if (!box || box.isEmpty()) return 0;
+    let minY = Infinity;
+    const v = this._tmpCorner;
+    for (let i = 0; i < 8; i++) {
+      v.set(
+        i & 1 ? box.max.x : box.min.x,
+        i & 2 ? box.max.y : box.min.y,
+        i & 4 ? box.max.z : box.min.z
+      );
+      v.applyQuaternion(quaternion).multiplyScalar(scale);
+      if (v.y < minY) minY = v.y;
+    }
+    return minY;
+  }
+
   /** 讓某塊殘骸進入重返大氣層的墜落狀態 */
   _startFall(item) {
     item.falling = true;
     item.fallSpeed = 4.2;
     item.landTimer = 0;
     item.landed = false;
+    item.restSettled = false;
+    item.toppleTime = 0;
     item.trailTimer = 0;
     // 從畫面一側切入，再以較大的水平位移斜切向中央。
     const side = Math.random() > 0.5 ? 1 : -1;
@@ -513,6 +568,13 @@ export class FloatingDebris {
       range(this.rand, 0, Math.PI * 2),
       range(this.rand, -0.16, 0.16)
     );
+    item.chunk.updateMatrixWorld(true);
+
+    // 用本體的真實包圍盒決定撞地高度：最低點碰到 y = 0 才算落地，
+    // 不再用 chunk 原點 <= 1.0 判斷（原點在樓體中央時底部早已穿進地面）。
+    if (!item.localBox) this._measureBodyBox(item);
+    item.fallLowest = this._lowestWorldY(item);
+    item.toppleFrom.copy(item.chunk.quaternion);
 
     if (!item.streak) {
       // 雙層尾焰：外層橘紅、內層白熱。兩根都朝下，長度隨速度拉長。
@@ -528,6 +590,7 @@ export class FloatingDebris {
         })
       );
       outer.position.y = 2.2;
+      outer.userData.fxTrail = true;
       item.chunk.add(outer);
       const inner = new THREE.Mesh(
         new THREE.CylinderGeometry(0.02, 0.34, 1, 8, 1, true),
@@ -541,6 +604,7 @@ export class FloatingDebris {
         })
       );
       inner.position.y = 1.6;
+      inner.userData.fxTrail = true;
       item.chunk.add(inner);
       item.streak = outer;
       item.streakInner = inner;
@@ -555,6 +619,7 @@ export class FloatingDebris {
         depthWrite: false,
       }));
       plasma.scale.setScalar(4);
+      plasma.userData.fxTrail = true;
       item.chunk.add(plasma);
       item.plasma = plasma;
     }
@@ -563,7 +628,7 @@ export class FloatingDebris {
     item.plasma.visible = true;
 
     // 尾焰軸線朝運動方向的反方向，讓火焰也沿斜向飛行路線拖曳。
-    const fallHeight = Math.max(1, item.fallStart.y - 1.0);
+    const fallHeight = Math.max(1, item.fallStart.y + item.fallLowest);
     const tailWorld = new THREE.Vector3(
       -item.fallDrift.x / fallHeight,
       1,
@@ -575,6 +640,103 @@ export class FloatingDebris {
     item.streakInner.quaternion.copy(tailRotation);
     item.streak.position.copy(tailLocal).multiplyScalar(2.2);
     item.streakInner.position.copy(tailLocal).multiplyScalar(1.6);
+  }
+
+  /** 撞地瞬間：把殘骸對齊地面、決定傾倒姿態與落點，並觸發衝擊特效與事件。 */
+  _land(item) {
+    const chunk = item.chunk;
+    item.landed = true;
+    item.landTimer = 0;
+    item.toppleTime = 0;
+    item.restSettled = false;
+    item.landPos.copy(chunk.position);
+    item.toppleFrom.copy(chunk.quaternion);
+
+    // 往水平行進方向倒：旋轉軸 = up × drift，角度約 55°–82°，倒下時沿地面滑一小段。
+    const dx = item.fallDrift.x;
+    const dz = item.fallDrift.z;
+    const len = Math.hypot(dx, dz) || 1;
+    const dirX = dx / len;
+    const dirZ = dz / len;
+    const tiltAxis = new THREE.Vector3(dirZ, 0, -dirX);
+    const tiltAngle = 0.96 + this.rand() * 0.48;
+    const tilt = new THREE.Quaternion().setFromAxisAngle(tiltAxis, tiltAngle);
+    item.toppleTo.copy(tilt).multiply(item.toppleFrom).normalize();
+
+    const slide = (0.9 + this.rand() * 1.3) * Math.min(1.5, chunk.scale.x);
+    const restY = -this._lowestWorldY(item, item.toppleTo, chunk.scale.x);
+    item.restPos.set(item.landPos.x + dirX * slide, restY, item.landPos.z + dirZ * slide);
+    item.toppleDuration = 0.72 + this.rand() * 0.28;
+
+    this._prepareChunkFade(item);
+    // 特效、音效與火堆都以貼地撞擊點為準（不是漂浮在空中的 chunk 原點）
+    item.crashPos.set(item.landPos.x, 0.25, item.landPos.z);
+    this.onImpact?.(item.crashPos, {
+      size: chunk.scale.x,
+      speed: item.fallSpeed,
+      kind: item.kind,
+    });
+    this._shockwave(item.crashPos);
+    this._blast(item.crashPos, chunk.scale.x);
+    // 撞擊瞬間的爆裂：大量火與煙從落點噴出
+    for (let i = 0; i < 30; i++) this._emit(this.firePool, item.crashPos, { fire: true, spreadScale: 4.0 });
+    for (let i = 0; i < 18; i++) this._emit(this.smokePool, item.crashPos, { spreadScale: 4.4, lift: 1.6 });
+    for (let i = 0; i < 8; i++) this._emit(this.darkSmokePool, item.crashPos, { spreadScale: 5.0, lift: 2.2 });
+    // 持續燃燒數秒（燃燒聲由 main.js 依火堆熱度提高環境火焰層）
+    this.crashFires.push({ pos: item.crashPos.clone(), life: 0, duration: 5.5 + Math.random() * 3 });
+  }
+
+  /** 落地後：傾倒至固定姿態（最低點貼地）、停留、淡出，最後回到遠方。 */
+  _updateLanded(item, dt) {
+    const chunk = item.chunk;
+    item.landTimer += dt;
+
+    // 四元數插值倒向一側，每一幀都把本體最低點對齊 y = 0：
+    // 過程中不穿地，倒完後固定在落點，不再往下沉。
+    if (item.toppleTime < item.toppleDuration) {
+      item.toppleTime = Math.min(item.toppleDuration, item.toppleTime + dt);
+      const u = item.toppleTime / item.toppleDuration;
+      const e = 1 - Math.pow(1 - u, 3);
+      chunk.quaternion.slerpQuaternions(item.toppleFrom, item.toppleTo, e);
+      chunk.position.x = THREE.MathUtils.lerp(item.landPos.x, item.restPos.x, e);
+      chunk.position.z = THREE.MathUtils.lerp(item.landPos.z, item.restPos.z, e);
+      chunk.position.y = -this._lowestWorldY(item, chunk.quaternion, chunk.scale.x);
+    } else if (!item.restSettled) {
+      item.restSettled = true;
+      chunk.quaternion.copy(item.toppleTo);
+      chunk.position.copy(item.restPos);
+    }
+
+    const fadeT = THREE.MathUtils.clamp(
+      (item.landTimer - item.fadeStart) / item.fadeDuration,
+      0,
+      1
+    );
+    const fade = 1 - THREE.MathUtils.smoothstep(fadeT, 0, 1);
+    if (item.fadeMaterials) {
+      for (const entry of item.fadeMaterials) {
+        entry.material.opacity = entry.opacity * fade;
+        entry.material.depthWrite = fade > 0.92 ? entry.depthWrite : false;
+      }
+    }
+    if (item.streak) item.streak.visible = false;
+    if (item.streakInner) item.streakInner.visible = false;
+    if (item.plasma) item.plasma.visible = false;
+    if (item.landTimer > item.fadeStart + item.fadeDuration + 0.25) {
+      this._resetChunkFade(item);
+      item.falling = false;
+      item.landed = false;
+      item.restSettled = false;
+      item.toppleTime = 0;
+      chunk.quaternion.identity();
+      item.base.set(
+        (Math.random() > 0.5 ? 1 : -1) * (16 + Math.random() * 26),
+        5 + Math.random() * 8,
+        -48 - Math.random() * 16
+      );
+      chunk.position.copy(item.base);
+      chunk.scale.setScalar(range(this.rand, 0.9, 1.35));
+    }
   }
 
   update(dt, time) {
@@ -599,114 +761,81 @@ export class FloatingDebris {
 
     for (const item of this.items) {
       const { chunk, base, phase, speed, amp, sway, spin } = item;
-      if (item.falling) {
-        // ── 大氣摩擦：一路在殘骸後方灑火、灑煙 ─────────────────────
-        item.trailTimer -= dt;
-        const fallingFast = item.fallSpeed > 3.0;
-        if (item.trailTimer <= 0) {
-          const wake = chunk.position;
-          const puffs = fallingFast ? 2 : 1;
-          for (let i = 0; i < puffs; i++) {
-            this._emit(this.firePool, wake, { fire: true, spreadScale: 1.4 });
-            this._emit(this.smokePool, wake, { spreadScale: 2.2 });
-            if (Math.random() < 0.4) this._emit(this.darkSmokePool, wake, { spreadScale: 2.6 });
-          }
-          item.trailTimer = 0.045;
-        }
 
-        if (base.y > 1.0) {
-          item.fallSpeed += dt * 7.2;
-          base.y -= item.fallSpeed * dt;
-          // 依下降高度推進水平位移，形成穩定、可讀的斜向軌跡，而非左右飄動。
-          const fallProgress = THREE.MathUtils.clamp(
-            (item.fallStart.y - base.y) / Math.max(1, item.fallStart.y - 1.0),
-            0,
-            1
-          );
-          chunk.position.set(
-            item.fallStart.x + item.fallDrift.x * fallProgress + Math.sin(time * 2.1 + phase) * 0.09,
-            Math.max(0.8, base.y),
-            item.fallStart.z + item.fallDrift.z * fallProgress + Math.cos(time * 1.7 + phase) * 0.07
-          );
-          const speedHeat = THREE.MathUtils.clamp((item.fallSpeed - 2.0) / 9.0, 0, 1);
-          const streakScale = 0.8 + speedHeat * 2.2;
-          if (item.streak) {
-            item.streak.visible = true;
-            item.streak.scale.set(1 + speedHeat * 1.2, streakScale, 1 + speedHeat * 1.2);
-            item.streak.material.opacity = 0.4 + speedHeat * 0.5;
-          }
-          if (item.streakInner) {
-            item.streakInner.scale.set(0.8 + speedHeat * 0.9, streakScale * 0.85, 0.8 + speedHeat * 0.9);
-            item.streakInner.material.opacity = 0.55 + speedHeat * 0.25;
-          }
-          if (item.plasma) {
-            item.plasma.material.opacity = 0.12 + speedHeat * 0.34;
-            const ps = chunk.scale.x * (2.6 + speedHeat * 3.4);
-            item.plasma.scale.setScalar(ps);
-          }
-          // 保持碎塊姿態穩定，路徑和尾焰已經呈現斜向墜落。
-
-          if (item.fallSpeed > hottestSpeed) {
-            hottestSpeed = item.fallSpeed;
-            hottest = chunk;
-          }
-        } else {
-          if (!item.landed) {
-            item.landed = true;
-            this._prepareChunkFade(item);
-            item.landY = 0.8 + (chunk.userData.groundOffset || 0) * chunk.scale.y;
-            item.crashPos.copy(chunk.position);
-            this.onImpact?.(chunk.position);
-            this._shockwave(chunk.position);
-            this._blast(chunk.position, chunk.scale.x);
-            // 撞擊瞬間的爆裂：大量火與煙從落點噴出
-            for (let i = 0; i < 30; i++) this._emit(this.firePool, chunk.position, { fire: true, spreadScale: 4.0 });
-            for (let i = 0; i < 18; i++) this._emit(this.smokePool, chunk.position, { spreadScale: 4.4, lift: 1.6 });
-            for (let i = 0; i < 8; i++) this._emit(this.darkSmokePool, chunk.position, { spreadScale: 5.0, lift: 2.2 });
-            // 持續燃燒數秒
-            this.crashFires.push({ pos: item.crashPos.clone(), life: 0, duration: 5.5 + Math.random() * 3 });
-          }
-          item.landTimer += dt;
-          chunk.position.y = item.landY + Math.max(0, 1 - item.landTimer * 2.8) * 0.55;
-          const fadeT = THREE.MathUtils.clamp(
-            (item.landTimer - item.fadeStart) / item.fadeDuration,
-            0,
-            1
-          );
-          const fade = 1 - THREE.MathUtils.smoothstep(fadeT, 0, 1);
-          if (item.fadeMaterials) {
-            for (const entry of item.fadeMaterials) {
-              entry.material.opacity = entry.opacity * fade;
-              entry.material.depthWrite = fade > 0.92 ? entry.depthWrite : false;
-            }
-          }
-          if (item.streak) item.streak.visible = false;
-          if (item.streakInner) item.streakInner.visible = false;
-          if (item.plasma) item.plasma.visible = false;
-          if (item.landTimer > item.fadeStart + item.fadeDuration + 0.25) {
-            this._resetChunkFade(item);
-            item.falling = false;
-            item.landed = false;
-            base.set(
-              (Math.random() > 0.5 ? 1 : -1) * (16 + Math.random() * 26),
-              5 + Math.random() * 8,
-              -48 - Math.random() * 16
-            );
-            chunk.position.copy(base);
-            chunk.scale.setScalar(range(this.rand, 0.9, 1.35));
-          }
-        }
+      // 已落地：傾倒 → 固定 → 淡出
+      if (item.landed) {
+        this._updateLanded(item, dt);
         continue;
       }
 
-      chunk.position.set(
-        base.x + Math.sin(time * speed * 0.7 + phase) * sway,
-        base.y + Math.sin(time * speed + phase) * amp,
-        base.z + Math.cos(time * speed * 0.5 + phase * 1.3) * sway * 0.6
+      // 平常漂浮在遠方的殘骸
+      if (!item.falling) {
+        chunk.position.set(
+          base.x + Math.sin(time * speed * 0.7 + phase) * sway,
+          base.y + Math.sin(time * speed + phase) * amp,
+          base.z + Math.cos(time * speed * 0.5 + phase * 1.3) * sway * 0.6
+        );
+        chunk.rotation.x += spin.x * 0.016;
+        chunk.rotation.y += spin.y * 0.016;
+        chunk.rotation.z += spin.z * 0.016;
+        continue;
+      }
+
+      // ── 墜落中：大氣摩擦在殘骸後方灑火、灑煙 ─────────────────────
+      item.trailTimer -= dt;
+      const fallingFast = item.fallSpeed > 3.0;
+      if (item.trailTimer <= 0) {
+        const wake = chunk.position;
+        const puffs = fallingFast ? 2 : 1;
+        for (let i = 0; i < puffs; i++) {
+          this._emit(this.firePool, wake, { fire: true, spreadScale: 1.4 });
+          this._emit(this.smokePool, wake, { spreadScale: 2.2 });
+          if (Math.random() < 0.4) this._emit(this.darkSmokePool, wake, { spreadScale: 2.6 });
+        }
+        item.trailTimer = 0.045;
+      }
+
+      item.fallSpeed += dt * 7.2;
+      base.y -= item.fallSpeed * dt;
+      // 本體最低點貼到地面時的 chunk 原點高度（例如高樓原點會停在半空中，底部剛好落地）
+      const contactY = -item.fallLowest;
+      // 依下降高度推進水平位移，形成穩定、可讀的斜向軌跡，而非左右飄動。
+      const fallProgress = THREE.MathUtils.clamp(
+        (item.fallStart.y - base.y) / Math.max(1, item.fallStart.y - contactY),
+        0,
+        1
       );
-      chunk.rotation.x += spin.x * 0.016;
-      chunk.rotation.y += spin.y * 0.016;
-      chunk.rotation.z += spin.z * 0.016;
+      chunk.position.set(
+        item.fallStart.x + item.fallDrift.x * fallProgress + Math.sin(time * 2.1 + phase) * 0.09,
+        base.y,
+        item.fallStart.z + item.fallDrift.z * fallProgress + Math.cos(time * 1.7 + phase) * 0.07
+      );
+      const speedHeat = THREE.MathUtils.clamp((item.fallSpeed - 2.0) / 9.0, 0, 1);
+      const streakScale = 0.8 + speedHeat * 2.2;
+      if (item.streak) {
+        item.streak.visible = true;
+        item.streak.scale.set(1 + speedHeat * 1.2, streakScale, 1 + speedHeat * 1.2);
+        item.streak.material.opacity = 0.4 + speedHeat * 0.5;
+      }
+      if (item.streakInner) {
+        item.streakInner.scale.set(0.8 + speedHeat * 0.9, streakScale * 0.85, 0.8 + speedHeat * 0.9);
+        item.streakInner.material.opacity = 0.55 + speedHeat * 0.25;
+      }
+      if (item.plasma) {
+        item.plasma.material.opacity = 0.12 + speedHeat * 0.34;
+        const ps = chunk.scale.x * (2.6 + speedHeat * 3.4);
+        item.plasma.scale.setScalar(ps);
+      }
+
+      if (base.y <= contactY) {
+        // 最低點碰到地面：精準吸附到 y = 0 後開始傾倒
+        chunk.position.y = contactY;
+        base.y = contactY;
+        this._land(item);
+      } else if (item.fallSpeed > hottestSpeed) {
+        hottestSpeed = item.fallSpeed;
+        hottest = chunk;
+      }
     }
 
     // 落地後的火堆：繼續冒火與濃煙，慢慢熄掉

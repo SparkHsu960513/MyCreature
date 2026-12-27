@@ -183,3 +183,48 @@
 - [ ] **待創作者實機確認（天氣音）**：雨聲／風沙音量平衡與雷聲大小（目前以其他音效音量為基準估計，實機可能需微調）、雷暴時雨聲會不會蓋過生物音效、是否需要獨立的「環境音量」滑桿。
 - [x] **第四面牆互動：撲鏡頭（同日追加）**：新增 `js/ambush.js`，主生物在漫遊空檔隨機（首次約 16–28 秒、之後 26–48 秒）或按 `4`／底部「撲鏡頭」按鈕時，先張開八隻蜘蛛長腳、沿拋物線撲到鏡頭前，零件與齒輪貼滿畫面、黏液暗角與鏡頭震動側傾，期間每口咬合往前壓近並甩出一組三圈青／橘加色波動光；嚼完沿拋物線跳回原位落地。`js/creature.js` 新增 `ambushLock` 鎖住移動／狩獵／繁殖／待機並在結束還原；`main.js` 建立系統、綁定按鈕與 `4` 鍵、加上鏡頭震動與側傾；`index.html` 新增 `#ambush-overlay` 與按鈕；`js/sound.js` 新增撞擊、咀嚼、上衝尖叫、逐口奸笑與撤退嘲笑奸笑等共振峰人聲。依回饋移除口器牙齒，改為零件貼臉＋波動光。headless 已確認各階段姿態、波動光、完整循環可還原與無 console 錯誤。
 - [ ] **待創作者實機確認（撲鏡頭）**：隨機觸發間隔（首次 16–28 秒、之後 26–48 秒）與整體 4.4 秒節奏是否合適、貼臉壓近程度與暗角濃度是否會暈或擋太多、波動光亮度與密度、尖叫／奸笑音效的音量與「嘲笑感」是否到位；以及是否要讓這個事件跟天氣／聲音狀態有更多連動。
+
+### 2026-12-24 第九輪：螢光橘雨傷害、進食進化、背景成長、長笛音色、常駐環境音與撲鏡頭改版
+
+- [x] **螢光橘雨傷害（`js/creature.js`、`js/slime.js`、`main.js`、`index.html`）**：只傷主角；每秒 `0.045 * rainExposure`（滿雨量約 4.5%，落在 `RULES.md` 的 2%–5%），雨停後以 `0.022/s` 回復。冬眠（`dormantPower > 0.62`）、解體中、撲鏡頭鎖定免疫；接班後 `invulnTimer = 2.4`。新增 `health`／`rainExposure`／`hurtVisual`／`painPower`，著色器新增 `uHurt`（暗沉腐蝕）、`uPain`（壓扁扭動波紋）、`uEvolve`（能量脈絡）；受傷時腺體與核心變暗、身體壓扁抽動，雨停慢慢復原。
+- [x] **死亡解體與接班／重生**：血量歸零觸發 `_dieFromRain()` → `idleAction.type = 'disassemble'`（散落→rest），計時後 `_succession()`：先呼叫 `life.takeoverNear()` 讓附近前景背景個體接班（`life._remove()` 移除該個體、主角移到牠的位置、以 `inheritedSize / 0.66` 換算 `evoBaseScale` 0.9–1.45、重置進化階段與配件、`invulnTimer = 2.4`）；沒有可用個體時在死亡位置附近生成新主體並重置進度。`dead` 狀態阻擋點擊移動、分裂、待機與 hitTest，但允許解體流程完成。
+- [x] **進食進化**：`BASE_BODY_SCALE = 0.72`、`EVOLUTION_SCALE_STEP = 0.58`（0/1/2/3 階 → 0.72／1.30／1.88／2.46），每吃 3 隻升一階、第 3 階（共 9 隻）固定；`bodyHolder` 縮放帶動全身（body、skirt、gearRig、mechRig、glands、core、innerMechanics、hibernateRig）與 `hibernateBurrow`，底部仍貼地、相機跟隨拉遠、壓草半徑同步放大。三階配件 `evoRigs`／`evoTiers`：第 1 階 8 根青橘結晶棘冠、第 2 階 6 片共振膜鰭＋兩圈光環、第 3 階 6 根星冠觸角＋雙層星環；衛星齒輪依階段逐顆顯示；解體／縮球／冬眠／死亡時收斂隱藏。
+- [x] **生命／進化 HUD**：`index.html` 新增 `#vital` 面板（生命條、進化條、階段 `0/3–3/3`、提示文字「再捕食 N 隻進化下一階」／「已達最終形態」／雨傷提示），`main.js` 的 `syncVitalUI()` 每幀更新；`main.js` 迴圈先 `creature.setWeather(weather.state)` 再 `creature.update`。
+- [x] **背景個體覓食／吸能成長（`js/life.js`）**：每隻 mini 新增 `baseSize`、`maxSize`（出生時的 1.7–2.05 倍）、`renderSize`、`forageTimer`、`forageGlow`、`voiceTimer`；`_updateForaging()` 定時吸收環境能量慢慢長大、靠近黏液灘時加速並讓黏液灘加速乾掉，上限為 `maxSize`；`animateParts()` 依 `renderSize` 縮放並在吸能時鼓脹發光；`size` 仍供狩獵與接班使用。`takeoverNear()` 只挑前景可接班者（避開深處 `z < -6` 的徘徊者）。
+- [x] **所有個體聲音長笛化（`js/sound.js`）**：新增 `_flute()`（正弦主音＋三角泛音、低通濾波、帶通氣息噪音、慢起音、顫音、滑音與大量殘響）與 `_fluteChord()`；生物動作（`lifeVoice`、`move`、`hunt`、`hibernate`、`attract`、`pulse`、`hurt`、`evolve`、`disassemble`、`reproduce`、`ambush`、`split`）全部改用長笛語彙；冬眠時 `update()` 改為間歇低沉長笛長音；`life.onVoice` 接到 `creatureSound.lifeVoice`，背景個體定時發出高音域長笛呼喚。
+- [x] **常駐環境音（`js/sound.js`、`main.js`）**：新增低鳴（過濾噪音＋三顆微微失諧的低頻正弦）、火焰燃燒（多層噪音、LFO 晃動與隨機爆裂）、電弧（電流嗡鳴＋定時高壓啪滋，`arc(power, delay)` 可主動觸發）；`setEnvironment({ rumble, fire, arc })` 由 `main.js` 依背景火堆數（`debris.crashFires`）、主角瀕危狀態動態調整，雷暴時自動變旺；關閉聲音時全部靜音。
+- [x] **撲鏡頭改版（`js/ambush.js`、`index.html`、`main.js`）**：依回饋「一團包過來、觸手包覆後才從體內出現對我們戳戳」重寫並移除蜘蛛長腳；流程 `notice 0–0.5 → leap 0.5–1.0 → cover 1.0–3.35 → retreat 3.35–3.9 → recover 3.9–4.4`。`cover` 時整團貼在鏡頭前（依 `bodyRadius * feedScale` 自適應距離與中心高度，鼓脹與戳擊壓近），`#ambush-overlay` 改為黏液膜收攏（`--wrap`）與戳擊光斑（`--poke-alpha/x/y`）；`TENTACLE_APPEAR = 1.02s` 後 7 條觸手才自體內滑出，於 `[1.32, 1.72, 2.12, 2.5, 2.86, 3.12]` 伸向鏡頭戳擊，伴隨鏡頭震動、青橘波動光環與戳擊閃光；觸手改為 10 段平滑圓錐、依深度縮放的柔光 Sprite 與小亮點，戳前微微後縮。
+- [x] **驗證（headless Chrome + Windows Python stdlib WebSocket CDP）**：在真實頁面 `index.html?debug` 實測：
+  - 初始 `feedScale = 0.72`、三階配件皆隱藏、背景個體 `baseSize`／`maxSize` 正常；每 3 隻升階（0→1→2→3）、第 10 隻仍維持第 3 階，`feedTarget` = 0.72／1.30／1.88／2.46，HUD 顯示 `3/3` 與「已達最終形態」。
+  - 背景個體靠近黏液灘並縮短計時後，7.5 秒內 `size 0.503 → 0.596`、`renderSize 0.57`、`forageGlow = 1`、`rig.scale` 同步變大。
+  - 螢光橘雨 3 秒：`health 1 → 0.893`、`hurtVisual / uHurt = 0.357`、`pain = 0.51`；雨停 7 秒後 `health = 1`、`hurt = 0.003`、`rainExposure = 0`。
+  - 致死後進入 `dead`＋`disassemble / scatter`；接班分支：`life` 數量 3→2、`inherited = true`、`invulnTimer` 重新倒數 2.4、進化階段與配件重置、主角位置切到接班者位置；無接班者分支：`inherited = false`、主角在死亡位置附近重生、`feedScale = 0.72`。
+  - 撲鏡頭各時間點：`1.0s` 包覆瞬間觸手 0 條、`1.12s` 2 條、`1.35s` 起 7 條並有戳擊閃光（`--poke-alpha 0.65`）與波動光、`3.5s` 觸手收完、`4.05s` overlay 歸零；完整 4.4 秒循環後 `ambushLock = false`、`state = 'walk'`、群組位置與縮放還原、`4` 按鈕熄滅。截圖確認包覆感、觸手自體內伸出戳向鏡頭、波動光環與暗角。
+  - 聲音開啟後 `AudioContext = running`，全部長笛生物音、天氣音、雷聲、低鳴／火焰／電弧與 `lifeVoice` 呼叫皆無錯誤，環境增益在雷暴下正常上升；關閉後 `enabled = false`。
+- [ ] **待創作者實機確認**：長笛各動作音色與音量平衡、常駐低鳴／火焰／電弧是否蓋過生物音、雨傷 4.5%/秒的節奏與 2.4 秒接班無敵是否合適、第 3 階 2.46 倍體型在鏡頭與場景中是否協調、背景個體成長速度、撲鏡頭包覆感與觸手戳擊的節奏、亮度與戳擊光斑位置。
+- 備註：`js/ambush.js` 原本在第八輪新增的蜘蛛長腳與共振峰人聲已被本輪改版取代；本輪驗證用的臨時 CDP 測試腳本、截圖與 `_probe.html` 已移除。
+
+### 2026-12-27 第十輪：快捷鍵改版、About、殘骸聲音與固定、`R` 重置進化「零件＋能量匯聚」變身、聲音開關加固
+
+- [x] **快捷鍵與底部按鈕改版（`main.js`、`index.html`）**：`4` 改為繁殖（與左鍵點生物、底部按鈕共用 `runAction('reproduce')` → `triggerSplit()`），`5` 才是撲鏡頭（`runAction('ambush')` → `ambush.trigger()`）；底部按鈕列更新為 `1 解體`／`2 冬眠`／`3 誘捕`／`4 繁殖`／`5 撲鏡頭`，亮起狀態與鍵盤同步（`reproduce` 看 `split.active`、`ambush` 看 `ambush.active`）。
+- [x] **左上角 About 面板（`index.html`）**：玻璃面板風格的可收合說明，點按鈕開合、`Esc` 或點面板外可關閉；依「只要形容大概介紹就好，不用講那麼多機制很雜」精簡為四段：這是什麼／生物／環境／操作（操作保留 `1–5`、`R`、右鍵生成、滾輪縮放、聲音開關）。
+- [x] **殘骸落地爆炸聲、傾倒固定與燃燒聲（`js/debris.js`、`js/sound.js`、`main.js`）**：
+  - 落地判定改用排除尾焰（`streak`、`streakInner`、`plasma`、`fxTrail`）的本體 bounding box 最低點，落地時呼叫 `onImpact(position, { size, speed, kind })` 觸發 `sound.debrisImpact()`（高頻脆裂、主爆、次低頻下潛、火球呼嘯、碎石回彈、金屬折斷、廢墟回蕩）。
+  - 落地後本體 slerp 往一側傾倒並凍結在 `restPos` 不再下沉；`main.js` 依 `crashFires` 剩餘熱度計算 `burnHeat`，`setEnvironment({ fire: 1 + Math.min(2.6, burnHeat * 1.4) })` 提高火焰環境層與爆裂聲（`sound.js` fire 上限放寬到 4）。
+- [x] **`R` 重置進化（`js/creature.js`、`js/effects.js`、`js/reproduce.js`、`js/sound.js`、`main.js`、`index.html`）**：
+  - 規格：把主角重置回第 0 階（最小個體、體型 0.72 倍、三階配件收合、`mealsEaten` 歸零），生命值與位置不變；演出期間鎖住移動、狩獵、繁殖、待機與淋雨傷害，聚合成新個體後即可操作。
+  - 第一版：蓄光閃爍 → 解體 → 聚合成最小個體；依回饋「我只要閃光就好了，你不要每次都給我那個甚麼環狀的東東啦」移除星芒外的所有環狀物（`rings`／`groundRing`／螺旋光點 `motes`／reset 內的 `ripples.spawn()`）。
+  - 最終版：依回饋「我想要類似繁殖的感覺，有零件、能量匯聚的感覺」改為沿用繁殖儀式的零件與能量語彙（仍無任何環狀特效）：
+    - `charge`（1.15s）零件從四面八方飛入、生物蓄光高頻閃爍 → `channel`（1.0s）三道光束把能量灌進零件球、零件越轉越快 → `scatter`（0.95s）零件塌縮爆閃、生物解放解體 → `reform`（0.72s 再聚＋0.82s 能量再注入＋0.78s 變身完成）零件再次匯聚與塌縮、碎片沿原路吸回、體型縮到 0.72 倍 → `done`（0.85s）白閃餘暉淡出。
+    - `effects.js` 的 `TransformRig` 只保留閃光類元素：主星芒 `star`、橫向光刃 `streak`、斜向小星芒 `spark`、垂直光柱 `pillar`（十字雙面），對應 `charge`／`channel`／`scatter`／`reform`／`done` 相位；`ReproduceRig.begin(center, clusterY)` 新增可覆寫零件球基準高度（`_updatePartsRig` 以生物位置與 0.42 倍體型高度作為能量來源）。
+    - `_updateResetAnim` 驅動相位、`resetAnim` 欄位（`phase`、`p`、`birthP`、`releaseDone`、`channel2Started`、`afterT`、`afterP`、`screenFlash`）；`_finishResetEvolution()` 在聚合完成那一刻才歸零進化數值並呼叫 `evolve(0, false)`；`_reviveAt` 接班時清除 reset 狀態與 `transformPartsRig.end()`。
+    - `sound.js` 新增 `transform(mode)`：`charge`／`channel`／`burst`／`gather`／`release` 等分段長笛＋低鳴＋噪音合成（沿用既有 `_flute`／`_fluteChord`／`_tone`／`_noiseVoice`／`_choir`，並修正 `channel` 的 `endFrequency` 重複鍵為 `filterEnd`）。
+    - `main.js` 每幀寫入 `#impact-white` 全畫面白閃（`screenFlash`）、依相位計算鏡頭 `transformKick`（拉近最多約 0.25 倍、解放時往外彈開）與 `transformShake`（`camDist` 乘 `(1 - transformKick)`），HUD 提示「變身中・零件匯聚蓄光／能量注入零件球／解放解體／零件再聚與能量匯聚／重新聚合最小個體」與「變身完成・新的最小個體誕生」。
+- [x] **右下角聲音開關加固（`js/sound.js`、`main.js`、`index.html`）**：`toggle()` 先同步翻轉 `enabled` 再排 gain 與 `resume()`（快速連點不會競態卡住），失敗維持關閉；按鈕同步更新文字／`aria-pressed`／`title`；`#sound-toggle` z-index 3、`white-space: nowrap`、`touch-action: manipulation`、hover／focus-visible，`#keys` 按鈕不換行、700px 與 560px 斷點上移避免與 `#vital` 重疊。
+- [x] **機制檢核文件**：新增 `MECHANISMS-CHECK.md`，對照 `RULES.md` 與 3D 觀測版實作（15 項已實作、8 項部分實作、12 項未實作，含後續建議順序）。
+- [x] **驗證（headless Chrome + Windows Python CDP，`?debug`、停用快取）**：
+  - `.tmp-load-check.py`：`fadeOut true`、`error` display `none`、`resetAnim.phase = 'none'`、`uFlash = 0`、`errors 0`。
+  - `.tmp-reset-final-check.py`：先把主角設為第 2 階（`mealsEaten 6`、`feedScale 1.88`、配件全開）再按 `R`；過程依序出現 `charge → channel → scatter → reform（gather/channel/birth）→ done → none`，`reform` 期間 `partsPhase: birth`、`beams: 3`、`starOp 0.86`、`bodyFlash 0.71`、`screenFlash 0.5`；`done` 時 `stage 0`、`meals 0`、`feedScale 0.72`、`partsActive false`、`hud 0/3`；結束後 `phase none`、`tiersHidden true`、`bodyFlash 0`，再按 `R` 可重新進入 `charge`；全程無 console error／exception。截圖確認零件＋三道光束＋星芒閃光（無任何環狀物）。
+  - 先前同輪 CDP 已驗證：`4`／`5` 快捷鍵與按鈕同步、About 開合與行動版不超出視窗、聲音開關各寬度可點擊且不被遮擋、殘骸六塊落地位置／傾倒固定不再移動／爆炸聲與火焰環境值。
+- [ ] **待創作者實機確認**：`R` 變身節奏（總長約 6.25 秒＋0.85 秒餘暉）與零件、光束、閃光亮度；白閃是否太亮；零件球高度（`1.55 + 0.85 × 體型`、二次聚合 `1.78`）與不同進化階段的視覺搭配；About 文字長短；殘骸爆炸聲／燃燒聲的主觀聽感與音量；聲音開關在手機實機的點擊靈敏度。
+- 備註：`_updateScatterShards` 已還原為單純散射＋重置期間發光（不再懸浮螺旋）；`_finishResetEvolution` 後 `ballPower 0.9`／`scatterPower 0.06` 由 `_updateIdleAction` 的 `none` 分支以 `exp(-5dt)` 淡出。

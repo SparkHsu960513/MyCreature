@@ -59,6 +59,7 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
     uHurt: { value: 0 },
     uPain: { value: 0 },
     uEvolve: { value: 0 },
+    uFlash: { value: 0 },
     uFade: { value: 1 },
   };
 
@@ -222,6 +223,7 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
       uniform float uHuntAttract;
       uniform float uHurt;
       uniform float uEvolve;
+      uniform float uFlash;
       uniform float uFade;
 
       varying vec3 vNormalW;
@@ -314,9 +316,14 @@ export function createSlimeBody({ radius = 1.18 } = {}) {
         vec3 dullCol = mix(vec3(lum), col, 0.16) * vec3(0.44, 0.38, 0.32) + vec3(0.008, 0.006, 0.004);
         col = mix(col, dullCol, hurt * 0.94);
 
+        // R 重置進化「閃爍」：整顆膠體泛白青高亮，隨高頻明滅（uFlash 由 creature.js 驅動）
+        float flashBand = 0.72 + 0.28 * sin(vLocal.y * 22.0 - uTime * 26.0);
+        col += mix(cyan, vec3(0.86, 1.0, 0.98), 0.74) * uFlash * (0.55 + fres * 0.85 + flashBand * 0.5) * 1.35;
+
         float alpha = mix(0.48, 0.92, fres) + vRim * 0.045 + pulseBand * 0.025;
         alpha = mix(alpha, 0.95, uDormant);
         alpha = mix(alpha, 0.92, uBall);
+        alpha = mix(alpha, 0.95, clamp(uFlash, 0.0, 1.0) * 0.8);
         alpha *= 1.0 - uScatter * 0.94;
         alpha = clamp(alpha, 0.0, 0.96) * uFade;
         gl_FragColor = vec4(col, alpha);
@@ -341,6 +348,7 @@ export function createSlimePool({ radius = 3.2 } = {}) {
     uTime: { value: 0 },
     uLift: { value: 0 },
     uHurt: { value: 0 },
+    uFlash: { value: 0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -359,6 +367,7 @@ export function createSlimePool({ radius = 3.2 } = {}) {
       uniform float uTime;
       uniform float uLift;
       uniform float uHurt;
+      uniform float uFlash;
       varying vec2 vUv;
 
       ${NOISE_GLSL}
@@ -392,6 +401,9 @@ export function createSlimePool({ radius = 3.2 } = {}) {
         vec3 dullCol = col * vec3(0.48, 0.43, 0.38) + vec3(0.004, 0.003, 0.002);
         col = mix(col, dullCol, clamp(uHurt, 0.0, 1.0) * 0.86);
 
+        // R 重置進化的閃爍也會照亮腳下的黏液灘
+        col += vec3(0.42, 0.95, 0.88) * uFlash * (0.3 + rim * 0.75 + swirl * 0.2 * body);
+
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -422,6 +434,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
     uHurt: { value: 0 },
     uPain: { value: 0 },
     uEvolve: { value: 0 },
+    uFlash: { value: 0 },
     uFade: { value: 1 },
   };
 
@@ -483,6 +496,7 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
       uniform float uHide;
       uniform float uHurt;
       uniform float uEvolve;
+      uniform float uFlash;
       uniform float uFade;
       varying float vT;
       varying vec3 vN;
@@ -512,10 +526,12 @@ export function createSlimeSkirt({ topRadius = 0.82, bottomRadius = 1.52, height
         float hurt = clamp(uHurt * hurtMott, 0.0, 1.0);
         vec3 dullCol = col * vec3(0.44, 0.38, 0.32) + vec3(0.006, 0.004, 0.003);
         col = mix(col, dullCol, hurt * 0.92);
+        col += mix(cyan, vec3(0.9, 1.0, 0.98), 0.62) * uFlash * (0.85 + fres * 0.75);
 
         // 上下端都柔和羽化淡出，徹底消除接縫感；解體或縮球時隱藏
         float edgeFade = smoothstep(0.0, 0.24, vT) * smoothstep(1.0, 0.72, vT);
         float alpha = (0.18 + fres * 0.28 + ribbon * 0.12) * edgeFade * (1.0 - uDormant * 0.75) * (1.0 - uHide) * uFade;
+        alpha = clamp(alpha * (1.0 + uFlash * 0.9), 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
     `,

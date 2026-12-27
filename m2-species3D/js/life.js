@@ -372,6 +372,9 @@ export class BackgroundLife {
       const p = item.holder.position;
       const d = Math.hypot(p.x - x, p.z - z);
       if (d > maxDist) continue;
+      // 背景徘徊者位在深處（鏡頭不會跟著 Z 移動），只在牠剛好逛到前景時才接班，
+      // 免得主體換到鏡頭照不到、小小一隻的遠處；否則交給 _succession 在附近生成新主體。
+      if (st === 'wander' && (p.z < -6 || d > 12)) continue;
       // 優先選前景可獵捕的小個體；背景徘徊者距離較遠時才輪到牠
       const score = d + (st === 'wander' ? 10 : 0);
       if (score < bestScore) {

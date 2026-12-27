@@ -13,12 +13,15 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "m2-簡報大綱.md",
+                "file": "m1-簡報大綱.md",
                 "mode": "source",
-                "source": false
+                "source": false,
+                "backlinks": null,
+                "propertiesDisplay": null,
+                "inlineTitle": null
               },
               "icon": "lucide-file",
-              "title": "m2-簡報大綱"
+              "title": "m1-簡報大綱"
             }
           }
         ]
@@ -187,11 +190,11 @@
   },
   "active": "84830ebbabe24bb9",
   "lastOpenFiles": [
-    "m1-簡報大綱.md",
+    "m2-簡報大綱.md",
     "notes.md",
-    "project-notes.md",
     "threejs-sample-review.md",
-    "worklog.md",
-    "m2-簡報大綱.md"
+    "m1-簡報大綱.md",
+    "project-notes.md",
+    "worklog.md"
   ]
 }
